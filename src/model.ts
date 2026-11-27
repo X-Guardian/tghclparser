@@ -74,6 +74,8 @@ export type TokenType =
 	| 'list_comprehension'
 	| 'map_comprehension'
 	| 'function_call'
+	// A call's final argument expanded with `...` into the elements of a list, set or tuple
+	| 'variadic_arguments'
 
 	// Inline function definitions
 	| 'inline_function'
@@ -89,8 +91,6 @@ export type TokenType =
 	// Directives
 	| 'if_directive'
 	| 'for_directive'
-	| 'else_directive'
-	| 'endif_directive'
 
 	// Comments and whitespace
 	| 'block_comment'
@@ -358,6 +358,21 @@ export interface FunctionDefinition {
 	deprecationMessage?: string;
 }
 
+/**
+ * The parameters go-cty declares for a function, which are all HCL reads to count a call's arguments: their names, in
+ * order, and whether a variadic parameter takes any after them. A function may refuse a count these allow, as range
+ * does, in its own words; {@link FunctionDefinition.parameters} describes the calls it accepts.
+ */
+export interface FunctionArity {
+	params: string[];
+	variadic: boolean;
+}
+
+/** A function Terragrunt itself defines. */
+export interface BuiltinFunctionDefinition extends FunctionDefinition {
+	arity: FunctionArity;
+}
+
 
 export interface ResolvedReference {
 	value: RuntimeValue<ValueType>;
@@ -370,6 +385,12 @@ export interface RuntimeValue<T extends ValueType> {
 	value: RuntimeValueType<T>;
 	/** Set on a value sops stored encrypted, read from a file that could not be decrypted: there, but not to be shown. */
 	encrypted?: true;
+	/**
+	 * Set on a placeholder for an element of a list or object, or a local read by `read_terragrunt_config`, whose value
+	 * cannot be known yet: what it holds is why. Its siblings stay readable; reading it, or computing from anything
+	 * holding it, raises that error.
+	 */
+	unresolved?: Error;
 }
 
 /** What a sops read gives back: the decrypted document, or the encrypted one when the decrypt failed and the caller asked for it. */
