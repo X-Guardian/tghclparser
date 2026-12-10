@@ -12,7 +12,7 @@ import { DiagnosticSeverity } from 'vscode-languageserver';
 
 import { CtyNumber } from './cty-number';
 import { unmarshalType, unmarshalValue } from './cty-json';
-import { ConfigEvaluator, UnresolvedDependencyOutputError, runtimeValueToPlain } from './Evaluator';
+import { ConfigEvaluator, LocatedEvaluationError, UnresolvedDependencyOutputError, runtimeValueToPlain } from './Evaluator';
 import type { DependencyRequest, EvaluationProblem, RunSettings } from './Evaluator';
 import { goParseDuration, goParseInt } from './go-parse';
 import { orderedCliArgs, singleDashFlag } from './iacargs';
@@ -3317,7 +3317,9 @@ async function checkInputs(filePath: string, workDir: string, unit: LoadedUnit, 
 		names = new Set([...Object.keys(asRecord(rendered.inputs)), ...unresolved, ...outside]);
 		if (ignoreIncludedInputs) ignored = new Set(render.includedOnlyInputs.filter(name => !outside.has(name)));
 	} catch (error) {
-		return [finding(`Module inputs are not checked: ${error instanceof Error ? error.message : String(error)}`, 'error')];
+		const unchecked = (message: string) => `Module inputs are not checked: ${message}`;
+		if (error instanceof LocatedEvaluationError) return problemDiagnostics([error, ...error.further], unchecked);
+		return [finding(unchecked(error instanceof Error ? error.message : String(error)), 'error')];
 	}
 
 	const declared = new Set(variables.map(variable => variable.name));
