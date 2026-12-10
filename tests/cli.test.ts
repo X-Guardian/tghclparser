@@ -1286,6 +1286,51 @@ describe('CLI configuration discovery', function () {
 		await fs.rm(made.root, {recursive: true, force: true});
 	});
 
+	it('checks with --offline --inputs a unit reading locals that hold a secret beside plain values', async () => {
+		const cli = path.resolve('dist/cli.cjs');
+		const made = await workspaceWithLockedSops([]);
+		await fs.writeFile(path.join(made.root, 'rules.hcl'), [
+			'locals {',
+			'  secrets = yamldecode(sops_decrypt_file("${get_terragrunt_dir()}/locked.sops.yaml"))',
+			'  rules   = { private = ["open", "token ${local.secrets.token}"], public = "open" }',
+			'}'
+		].join('\n'));
+		await fs.mkdir(path.join(made.root, 'modules', 'app'), {recursive: true});
+		await fs.writeFile(path.join(made.root, 'modules', 'app', 'variables.tf'), 'variable "public" {}\nvariable "private" {}\n');
+		const validate = async (publicInput: string, flags: string[] = []) => {
+			await fs.writeFile(path.join(made.root, 'terragrunt.hcl'), [
+				'terraform {',
+				'  source = "./modules/app"',
+				'}',
+				'locals {',
+				'  rules = read_terragrunt_config("${get_terragrunt_dir()}/rules.hcl").locals.rules',
+				'}',
+				'inputs = {',
+				`  public  = ${publicInput}`,
+				'  private = local.rules.private',
+				'}'
+			].join('\n'));
+			return spawnSync(process.execPath, [cli, 'hcl', 'validate', '--offline', '--inputs', ...flags, '--working-dir', made.root],
+				{cwd: made.root, encoding: 'utf8', env: made.env});
+		};
+
+		const valid = await validate('local.rules.public');
+		expect(valid.status).to.equal(0, valid.stderr);
+		expect(valid.stderr).to.equal('');
+
+		const typo = await validate('local.rules.nope');
+		expect(typo.status).to.equal(1, typo.stderr);
+		expect(typo.stderr).to.contain('Missing attribute "nope"');
+
+		const located = await validate('local.rules.nope', ['--json']);
+		expect(located.status).to.equal(1, located.stderr);
+		expect(JSON.parse(located.stdout).map((item: {range: {filename: string; start: {line: number; column: number}}; detail: string}) =>
+			[item.range.filename, item.range.start.line, item.range.start.column, item.detail])).to.deep.equal([
+			[path.join(made.root, 'terragrunt.hcl'), 8, 13, 'Missing attribute "nope" on "rules"']
+		]);
+		await fs.rm(made.root, {recursive: true, force: true});
+	});
+
 	it('reports each fault found when validating where it is written, in the file the unit includes', async () => {
 		const cli = path.resolve('dist/cli.cjs');
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-located-')));
