@@ -749,7 +749,7 @@ export class Workspace {
 		if (resolution.kind === 'local') moduleDir = resolution.moduleDir;
 		else if (resolution.kind === 'remote') {
 			if (!this.remotePolicy?.trusted) return undefined;
-			const source = classifyModuleSource(resolution.sourceText, { defaultRegistryHost: await this.registryHostFor(found.configurations), origin: 'authored' });
+			const source = classifyModuleSource(resolution.sourceText, { defaultRegistryHost: await this.registryHostFor(found.configurations) });
 			if (source.kind !== 'registry' && source.kind !== 'git') return undefined;
 			try {
 				moduleDir = (await this.remoteModules.resolve(source)).moduleDir;
@@ -1041,7 +1041,7 @@ export class Workspace {
 		unit: PendingUnit
 	): Promise<ModuleVariablesState> {
 		const shown = redactSource(sourceText);
-		const source = classifyModuleSource(sourceText, { defaultRegistryHost: await this.registryHostFor(configurations), origin: 'authored' });
+		const source = classifyModuleSource(sourceText, { defaultRegistryHost: await this.registryHostFor(configurations) });
 		if (source.kind === 'other') return { status: 'unsupported', reason: source.reason, sourceText: shown, sourceInThisFile };
 		if (source.kind === 'local') return { status: 'unsupported', reason: `${shown} is not a form the language service recognises`, sourceText: shown, sourceInThisFile };
 		if (!policy.trusted) return { status: 'untrusted', sourceText: shown, sourceInThisFile };
