@@ -3,12 +3,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { CtyNumber, NUMBER_OUT_OF_RANGE } from './cty-number';
+import { arithmetic, comparison, negation, sequencePosition } from './cty-operations';
 import { FunctionOperation, invokeFunctionOperation, readArgs, FUNCTION_CONTEXT_KEY } from './function-ops';
 import type { InlineFunctionDefinition } from './inline-functions';
 import { checkTypeConstraint, readInlineFunction, readTypeConstraint, synthesizeDefinition } from './inline-functions';
 import { parseHclSyntax } from './syntax';
 import { Schema } from './Schema';
 import { encryptedSopsDocument } from './sops';
+import { goRepoRoot, RepoRootError } from './functions/git_repo_root';
 import type { FunctionArity, FunctionContext, FunctionDefinition, RuntimeValue, ValueType } from './model';
 import {
 	coerceToString,
@@ -27,7 +30,8 @@ import {
 	makeObjectValue,
 	makeSensitiveValue,
 	makeStringValue,
-	runtimeToPlain,
+	runtimeToJavaScript,
+	templatePart,
 	unwrapSensitive
 } from './functions/utils';
 import { isDefect } from './unresolved';
@@ -430,6 +434,8 @@ interface UnitContext {
 	resolved: Map<string, Promise<RuntimeValue<ValueType> | undefined>>;
 	/** Scopes for merged files that have not been evaluated when a dependency needs one, by path. */
 	structuralScopes: Map<string, Scope>;
+	/** The run's Git repository roots by the directories walked to them, shared with the configurations it reads. */
+	repoRoots: Map<string, string>;
 }
 
 type MergeStrategy = 'no_merge' | 'shallow' | 'deep';
@@ -984,7 +990,7 @@ export class ConfigEvaluator {
 			for (const [key, item] of items) {
 				const frame = new Map<string, RuntimeValue<ValueType>>();
 				if (variables.length === 2) {
-					frame.set(String(variables[0].value ?? ''), collectionValue?.type === 'array' ? makeNumberValue(Number(key)) : makeStringValue(key));
+					frame.set(String(variables[0].value ?? ''), collectionValue?.type === 'array' ? makeNumberValue(CtyNumber.fromInt64(Number(key))) : makeStringValue(key));
 				}
 				frame.set(String(variables.at(-1)?.value ?? ''), item);
 				scope.comprehension.push(frame);
@@ -1064,7 +1070,13 @@ export class ConfigEvaluator {
 	/** A fresh {@link UnitContext} for evaluating `filePath` as a unit. */
 	private newUnitContext(filePath: string, unitDir?: string): UnitContext {
 		const unitPath = path.resolve(filePath);
-		return { unitPath, unitDir: unitDir ?? path.dirname(unitPath), resolved: new Map(), structuralScopes: new Map() };
+		return {
+			unitPath,
+			unitDir: unitDir ?? path.dirname(unitPath),
+			resolved: new Map(),
+			structuralScopes: new Map(),
+			repoRoots: this.unitContext.getStore()?.repoRoots ?? new Map()
+		};
 	}
 
 	private async evaluateFile(filePath: string, content: string, workDir: string, unitDir?: string, skipInputs = false): Promise<FileResult> {
@@ -1333,6 +1345,7 @@ export class ConfigEvaluator {
 		for (const name of mergedUnresolved.keys()) mergedInputs.delete(name);
 
 		if (ownInputs === null && mergedInputs.size === 0 && mergedUnresolved.size === 0) mergedInputs = null;
+		if (mergedInputs !== null) checkInputNumbers(mergedInputs);
 
 		return {
 			filePath,
@@ -1346,11 +1359,6 @@ export class ConfigEvaluator {
 	}
 
 	private async makeContext(scope: Scope): Promise<FunctionContext> {
-		// A configuration need not live in a Git repository. Functions that
-		// genuinely require the repository root resolve it themselves and raise
-		// their own error, so resolving it eagerly here would fail evaluations
-		// that never ask for it.
-		const repoRoot = await this.findRepoRoot(scope.unitDir ?? scope.dir);
 		return {
 			workingDirectory: scope.dir,
 			environmentVariables: this.options.environmentVariables,
@@ -1382,7 +1390,7 @@ export class ConfigEvaluator {
 				original: scope.unit !== undefined && path.resolve(scope.filePath) !== scope.unit.unitPath ? scope.dir : undefined,
 				named: new Map([...scope.includes].map(([name, include]) => [name, include.dir]))
 			},
-			repoRoot,
+			repoRoots: this.unitContext.getStore()?.repoRoots,
 			readTerragruntConfig: async (relativePath: string) => {
 				this.assertTrusted('read_terragrunt_config');
 				const target = path.isAbsolute(relativePath)
@@ -1649,21 +1657,6 @@ export class ConfigEvaluator {
 		const plain: Record<string, unknown> = {};
 		for (const key of [...values.keys()].sort()) plain[key] = runtimeValueToPlain(values.get(key)!);
 		return makeStringValue(JSON.stringify(plain));
-	}
-
-	/**
-	 * Locates the Git repository containing `startDir`, or undefined when the
-	 * configuration is not inside a repository. Callers that require a
-	 * repository report that themselves.
-	 */
-	private async findRepoRoot(startDir: string): Promise<string | undefined> {
-		let current = path.resolve(startDir);
-		while (true) {
-			if (await pathExists(path.join(current, '.git'))) return current;
-			const parent = path.dirname(current);
-			if (parent === current) return undefined;
-			current = parent;
-		}
 	}
 
 	private async resolveLocal(scope: Scope, name: string): Promise<RuntimeValue<ValueType>> {
@@ -1968,13 +1961,8 @@ export class ConfigEvaluator {
 	private indexValue(base: RuntimeValue<ValueType>, index: RuntimeValue<ValueType>): RuntimeValue<ValueType> {
 		const current = unwrapSensitive(base);
 		if (current.type === 'array') {
-			if (index.type !== 'number') throw new Error('List index must be a number');
 			const items = current.value as RuntimeValue<ValueType>[];
-			const position = Number(index.value);
-			if (!Number.isInteger(position) || position < 0 || position >= items.length) {
-				throw new Error(`List index ${position} out of range`);
-			}
-			return unwrapSensitive(items[position]);
+			return unwrapSensitive(items[sequencePosition(items.length, index)]);
 		}
 		if (current.type === 'object' || current.type === 'block') {
 			const key = index.type === 'string' ? String(index.value) : coerceToString(index);
@@ -2125,7 +2113,7 @@ export class ConfigEvaluator {
 			case 'string_lit':
 				return makeStringValue(String(node.value ?? ''));
 			case 'number_lit':
-				return makeNumberValue(Number(node.value));
+				return makeNumberValue(numberLiteral(node));
 			case 'boolean_lit':
 				return makeBooleanValue(Boolean(node.value));
 			case 'null_lit':
@@ -2170,7 +2158,9 @@ export class ConfigEvaluator {
 				const [start, end] = (await this.evalOperands([node.children?.[0], node.children?.[1]], scope)).map(computable);
 				if (start.type !== 'number' || end.type !== 'number') throw new Error('range requires number arguments');
 				const items: RuntimeValue<ValueType>[] = [];
-				for (let value = Number(start.value); value < Number(end.value); value++) items.push(makeNumberValue(value));
+				const one = CtyNumber.fromInt64(1);
+				const limit = end.value as CtyNumber;
+				for (let value = start.value as CtyNumber; value.compare(limit) < 0; value = value.add(one)) items.push(makeNumberValue(value));
 				return makeArrayValue(items);
 			}
 			case 'list_comprehension':
@@ -2272,15 +2262,46 @@ export class ConfigEvaluator {
 		return makeObjectValue(map);
 	}
 
+	/**
+	 * Evaluates a quoted string or heredoc holding a template sequence as HCL does. One that is a single interpolation
+	 * and nothing else gives that interpolation's value as it is, of whatever type, as HCL's TemplateWrapExpr does;
+	 * any other is rendered to a string. A literal a strip marker emptied is still a part, as it is to HCL.
+	 *
+	 * @param node the interpolated string.
+	 * @param scope the scope of the file it is written in.
+	 * @returns its value.
+	 */
 	private async evalInterpolatedString(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
+		const children = node.children ?? [];
+		if (children.length === 1 && children[0].type === 'interpolation') return this.evalNode(children[0], scope);
+		return this.renderTemplate(node, scope);
+	}
+
+	/**
+	 * Renders a template to a string as HCL's TemplateExpr does, each interpolation's value converted as
+	 * {@link templatePart} converts it, even where the template is one interpolation: a directive's branch or loop is
+	 * a template of its own that HCL never passes through.
+	 *
+	 * @param node the template: an interpolated string, or a string literal for one with no sequence in it.
+	 * @param scope the scope of the file it is written in.
+	 * @returns the rendered string, sensitive when any part is.
+	 * @throws Error where a value is written that does not convert, in HCL's words.
+	 */
+	private async renderTemplate(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
+		if (node.type === 'string_lit') return makeStringValue(String(node.value ?? ''));
+		if (node.type !== 'interpolated_string') throw new Error(`A template cannot be a ${node.type}`);
 		const parts = await this.settleOperands((node.children ?? []).map(child => {
-			if (child.type === 'string_lit') return async () => String(child.value ?? '');
+			if (child.type === 'string_lit') return async () => ({ text: String(child.value ?? ''), sensitive: false });
 			if (child.type === 'interpolation' || child.type === 'if_directive' || child.type === 'for_directive') {
-				return async () => coerceToString(computable(await this.evalNode(child, scope)));
+				return async () => {
+					const value = computable(await this.evalNode(child, scope));
+					return this.atNode(child.type === 'interpolation' ? child.children?.[0] : child, scope, () => templatePart(value));
+				};
 			}
 			throw new Error(`A template cannot hold a ${child.type}`);
 		}));
-		return makeStringValue(parts.join(''));
+		const rendered = makeStringValue(parts.map(part => part.text).join(''));
+		return parts.some(part => part.sensitive) ? makeSensitiveValue(rendered) : rendered;
 	}
 
 	/**
@@ -2295,7 +2316,7 @@ export class ConfigEvaluator {
 		const [condition, whenTrue, whenFalse] = node.children ?? [];
 		const value = computable(await this.evalNode(condition, scope));
 		const truth = this.atNode(condition, scope, () => conditionValue(value));
-		return this.evalNode(truth ? whenTrue : whenFalse, scope);
+		return this.renderTemplate(truth ? whenTrue : whenFalse, scope);
 	}
 
 	/**
@@ -2306,7 +2327,7 @@ export class ConfigEvaluator {
 	 * @param node the for_directive: its key variable if it has one, its value variable, the collection and the
 	 *   template it repeats.
 	 * @param scope the scope of the file it is written in.
-	 * @returns the concatenated renderings, sensitive when the collection is.
+	 * @returns the concatenated renderings, sensitive when the collection or any rendering is.
 	 * @throws Error at the collection when it is null or cannot be iterated, in HCL's words.
 	 */
 	private async evalTemplateFor(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
@@ -2317,59 +2338,38 @@ export class ConfigEvaluator {
 		const collectionValue = unwrapSensitive(marked);
 		const items = this.atNode(collection, scope, () => iterateValue(collectionValue));
 		let rendered = '';
+		let sensitive = marked !== collectionValue;
 		for (const [key, item] of items) {
 			const frame = new Map<string, RuntimeValue<ValueType>>();
 			if (variables.length === 2) {
-				frame.set(String(variables[0].value ?? ''), collectionValue.type === 'array' ? makeNumberValue(Number(key)) : makeStringValue(key));
+				frame.set(String(variables[0].value ?? ''), collectionValue.type === 'array' ? makeNumberValue(CtyNumber.fromInt64(Number(key))) : makeStringValue(key));
 			}
 			frame.set(String(variables[variables.length - 1].value ?? ''), item);
 			scope.comprehension.push(frame);
 			try {
-				rendered += coerceToString(computable(await this.evalNode(template, scope)));
+				const repeated = await this.renderTemplate(template, scope);
+				const text = unwrapSensitive(repeated);
+				rendered += String(text.value);
+				sensitive ||= text !== repeated;
 			} finally {
 				scope.comprehension.pop();
 			}
 		}
-		return marked === collectionValue ? makeStringValue(rendered) : makeSensitiveValue(makeStringValue(rendered));
+		return sensitive ? makeSensitiveValue(makeStringValue(rendered)) : makeStringValue(rendered);
 	}
 
 	private async evalComparison(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
-		const [left, right] = (await this.evalOperands([node.children?.[0], node.children?.[1]], scope)).map(computable).map(unwrapSensitive);
-		const operator = node.value === undefined ? '' : String(node.value);
-		const a = comparisonValue(left);
-		const b = comparisonValue(right);
-		let result = false;
-		switch (operator) {
-			case '==': result = a === b; break;
-			case '!=': result = a !== b; break;
-			case '<': result = a < b; break;
-			case '<=': result = a <= b; break;
-			case '>': result = a > b; break;
-			case '>=': result = a >= b; break;
-			default: throw new Error(`Unknown comparison operator "${operator}"`);
-		}
-		return makeBooleanValue(result);
+		const [left, right] = (await this.evalOperands([node.children?.[0], node.children?.[1]], scope)).map(computable);
+		return comparison(node.value === undefined ? '' : String(node.value), left, right);
 	}
 
 	private async evalArithmetic(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
 		const operator = node.value === undefined ? '' : String(node.value);
 		if (operator === '-' && (node.children?.length ?? 0) === 1) {
-			const value = computable(await this.evalNode(node.children?.[0], scope));
-			if (value.type !== 'number') throw new Error('Unary minus requires a number');
-			return makeNumberValue(-Number(value.value));
+			return negation(computable(await this.evalNode(node.children?.[0], scope)));
 		}
 		const [left, right] = (await this.evalOperands([node.children?.[0], node.children?.[1]], scope)).map(computable);
-		if (left.type !== 'number' || right.type !== 'number') throw new Error('Arithmetic requires numbers');
-		const a = Number(left.value);
-		const b = Number(right.value);
-		switch (operator) {
-			case '+': return makeNumberValue(a + b);
-			case '-': return makeNumberValue(a - b);
-			case '*': return makeNumberValue(a * b);
-			case '/': return makeNumberValue(a / b);
-			case '%': return makeNumberValue(a % b);
-			default: throw new Error(`Unknown arithmetic operator "${operator}"`);
-		}
+		return arithmetic(operator, left, right);
 	}
 
 	/**
@@ -2443,7 +2443,7 @@ export class ConfigEvaluator {
 			if (variables.length === 2) {
 				frame.set(
 					String(variables[0].value ?? ''),
-					collectionValue.type === 'array' ? makeNumberValue(Number(key)) : makeStringValue(key)
+					collectionValue.type === 'array' ? makeNumberValue(CtyNumber.fromInt64(Number(key))) : makeStringValue(key)
 				);
 			}
 			frame.set(String(variables[variables.length - 1].value ?? ''), item);
@@ -2694,7 +2694,7 @@ export class ConfigEvaluator {
 	): Promise<RuntimeValue<ValueType>> {
 		if (!definition.compiled) definition.compiled = this.compileJsBody(definition);
 
-		const plainArgs = args.map(value => runtimeToPlain(value));
+		const plainArgs = args.map(value => runtimeToJavaScript(value));
 		const binding = await this.makeTgBinding(definition, context);
 
 		let result: unknown;
@@ -2750,7 +2750,7 @@ export class ConfigEvaluator {
 			// is being resolved. Do not eagerly recurse into that one merely to
 			// build the binding; guardedNamespace still fails if the body reads it.
 			if (activePath.some(entry => entry.scope === scope && entry.name === name)) continue;
-			resolved[name] = runtimeToPlain(await this.resolveLocal(scope, name));
+			resolved[name] = runtimeToJavaScript(await this.resolveLocal(scope, name));
 		}
 		return resolved;
 	}
@@ -2782,9 +2782,18 @@ export class ConfigEvaluator {
 				localName => `Inline function "${definition.name}" referenced undefined local "${localName}" on include "${name}"`
 			);
 			if (include.result.inputs) {
-				exposed.inputs = runtimeToPlain(makeObjectValue(include.result.inputs));
+				exposed.inputs = runtimeToJavaScript(makeObjectValue(include.result.inputs));
 			}
 			includes[name] = exposed;
+		}
+
+		const terragruntDir = context.terragruntDir ?? scope.dir;
+		let repoRoot: string | null;
+		try {
+			repoRoot = await goRepoRoot(terragruntDir, context.environmentVariables, context.repoRoots);
+		} catch (error) {
+			if (!(error instanceof RepoRootError)) throw error;
+			repoRoot = null;
 		}
 
 		return {
@@ -2796,7 +2805,7 @@ export class ConfigEvaluator {
 					convertToRuntimeValue(value, `tg.call("${name}") argument ${index + 1}`));
 				const inline = this.findInlineFunction(scope, name);
 				if (inline) {
-					return runtimeToPlain(await this.callInlineFunction(inline, runtimeArgs));
+					return runtimeToJavaScript(await this.callInlineFunction(inline, runtimeArgs));
 				}
 				if (!this.schema.getFunctionDefinition(name)) {
 					throw new Error(`tg.call in inline function "${definition.name}" named unknown function "${name}"`);
@@ -2806,7 +2815,7 @@ export class ConfigEvaluator {
 						`tg.call is unavailable to inline function "${definition.name}": the evaluation context has no function evaluator`
 					);
 				}
-				return runtimeToPlain(await context.evaluateFunction(name, runtimeArgs));
+				return runtimeToJavaScript(await context.evaluateFunction(name, runtimeArgs));
 			},
 			local: guardedNamespace(locals, name => (
 				scope.locals.has(name)
@@ -2820,8 +2829,8 @@ export class ConfigEvaluator {
 				name => `Inline function "${definition.name}" referenced unexposed or undefined include "${name}"`
 			),
 			context: {
-				terragruntDir: context.terragruntDir ?? scope.dir,
-				repoRoot: context.repoRoot ?? null,
+				terragruntDir,
+				repoRoot,
 				workingDirectory: context.workingDirectory,
 				environmentVariables: { ...context.environmentVariables }
 			}
@@ -2894,22 +2903,57 @@ function comprehensionCondition(value: RuntimeValue<ValueType>): boolean {
  * @throws Error when the key is null or a collection, as HCL refuses it.
  */
 function comprehensionKey(value: RuntimeValue<ValueType>): string {
-	if (value.type === 'string' || value.type === 'number' || value.type === 'boolean') return String(value.value);
+	if (value.type === 'string' || value.type === 'number' || value.type === 'boolean') return coerceToString(value);
 	if (value.type === 'null') throw new Error('The key of a for expression must not be null');
 	throw new Error(`The key of a for expression must be a string, got ${value.type}`);
 }
 
-function comparisonValue(value: RuntimeValue<ValueType>): string | number {
-	switch (value.type) {
-		case 'string':
-		case 'number':
-		case 'boolean':
-			return value.value as string | number;
-		case 'null':
-			return '';
-		default:
-			return JSON.stringify(value.value);
-	}
+/**
+ * The value of a number literal, read from its text as HCL reads it with go-cty's ParseNumberVal.
+ *
+ * @throws Error in HCL's words when the text is not a number go-cty can read, and in Terragrunt's when its magnitude is
+ *   beyond 1e±4096, which Terragrunt refuses as it parses a configuration.
+ */
+function numberLiteral(node: TNode): CtyNumber {
+	const number = CtyNumber.tryParse(String(node.value));
+	if (!number) throw new Error('Invalid number literal: Failed to recognize the value of this number literal.');
+	if (!number.withinSupportedRange()) throw new Error(NUMBER_OUT_OF_RANGE);
+	return number;
+}
+
+/**
+ * Refuses inputs Terragrunt cannot convert, as its ParseCtyValueToMap refuses them for every command: first a number
+ * whose magnitude is beyond 1e±4096, named by its path in the inputs, and then an infinity, which JSON cannot hold.
+ * Attributes are visited in the order of their names, as go-cty walks an object.
+ *
+ * @param inputs the inputs.
+ */
+function checkInputNumbers(inputs: Map<string, RuntimeValue<ValueType>>): void {
+	let infinite = false;
+	const visit = (value: RuntimeValue<ValueType>, path: string): void => {
+		const current = unwrapSensitive(value);
+		switch (current.type) {
+			case 'number': {
+				const number = current.value as CtyNumber;
+				if (!number.withinSupportedRange()) throw new Error(`${path}: ${NUMBER_OUT_OF_RANGE}`);
+				if (number.isInfinite()) infinite = true;
+				return;
+			}
+			case 'array':
+				(current.value as RuntimeValue<ValueType>[]).forEach((item, index) => visit(item, `${path}[${index}]`));
+				return;
+			case 'object':
+			case 'block': {
+				const map = current.value as Map<string, RuntimeValue<ValueType>>;
+				for (const key of [...map.keys()].sort(compareStrings)) visit(map.get(key)!, `${path}.${key}`);
+				return;
+			}
+			default:
+				return;
+		}
+	};
+	for (const key of [...inputs.keys()].sort(compareStrings)) visit(inputs.get(key)!, key);
+	if (infinite) throw new Error('failed to serialize value: cannot serialize infinity as JSON');
 }
 
 /**
@@ -3127,6 +3171,10 @@ function functionArguments(name: string, args: RuntimeValue<ValueType>[]): Runti
 /** What stands in for a value sops stored encrypted wherever a plain form of it is shown. */
 export const ENCRYPTED_VALUE = '(encrypted)';
 
+/**
+ * A value in plain JavaScript: strings, booleans, null, arrays and records, and each number a {@link CtyNumber},
+ * which JSON.stringify writes as its exact decimal text.
+ */
 export function runtimeValueToPlain(value: RuntimeValue<ValueType>): unknown {
 	switch (value.type) {
 		case 'string':

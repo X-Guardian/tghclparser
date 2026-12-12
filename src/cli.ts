@@ -10,9 +10,10 @@ import { URI } from 'vscode-uri';
 
 import { DiagnosticSeverity } from 'vscode-languageserver';
 
+import { CtyNumber } from './cty-number';
 import { ConfigEvaluator, UnresolvedDependencyOutputError, runtimeValueToPlain } from './Evaluator';
 import type { DependencyRequest, EvaluationProblem } from './Evaluator';
-import { convertToRuntimeValue, makeObjectValue } from './functions/utils';
+import { compareStrings, convertToRuntimeValue, makeObjectValue, parseJsonDocument } from './functions/utils';
 import type { RuntimeValue, ValueType } from './model';
 import type { FunctionDefinition } from './model';
 import { ambientCredentials } from './credentials';
@@ -112,8 +113,13 @@ const fileNames = new Set([
 	'terragrunt.autoinclude.stack.hcl'
 ]);
 
+/** Whether a plain value is an object of attributes: not null, a list or a number. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof CtyNumber);
+}
+
 function validateJSONShape(value: unknown, fileName: string): void {
-	if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+	if (!isRecord(value)) {
 		throw new Error('JSON configuration must be an object');
 	}
 	if (fileName === 'terragrunt.values.hcl.json') return;
@@ -1244,9 +1250,58 @@ function offsetPosition(content: string, offset: number): {line: number; charact
 	return {line: lines.length - 1, character: lines[lines.length - 1].length};
 }
 
+/**
+ * A rendered configuration as Terragrunt's `render --json` writes it: Terragrunt reads go-cty's JSON back with Go's
+ * encoding/json, which takes each number as the float64 nearest its decimal text, and writes that float64 in full
+ * digits, or with an exponent when it is below 1e-6 or from 1e21, and each object's keys in the order of their bytes.
+ *
+ * @param plain the configuration, as {@link runtimeValueToPlain} gives it.
+ * @returns the JSON text.
+ * @throws Error in Go's words for a number beyond the largest float64.
+ */
+function renderedJson(plain: unknown): string {
+	const write = (value: unknown, path: string): string => {
+		if (value instanceof CtyNumber) {
+			const text = value.toString();
+			const float = Number(text);
+			if (!Number.isFinite(float)) {
+				throw new Error(`json: cannot unmarshal number ${text} into Go struct field CtyJSONOutput.value${path} of type float64`);
+			}
+			return goJsonFloat(float);
+		}
+		if (Array.isArray(value)) return `[${value.map((item, index) => write(item, `${path}.${index}`)).join(',')}]`;
+		if (isRecord(value)) {
+			return `{${Object.keys(value).sort(compareStrings).map(key => `${JSON.stringify(key)}:${write(value[key], `${path}.${key}`)}`).join(',')}}`;
+		}
+		return JSON.stringify(value);
+	};
+	return write(plain, '');
+}
+
+/**
+ * A float64 as Go's encoding/json writes it: the fewest digits that read back to it, as strconv gives them and as
+ * JavaScript's toExponential gives them too, with an exponent below 1e-6 or from 1e21, written `e-7` or `e+21`.
+ */
+function goJsonFloat(value: number): string {
+	const sign = value < 0 || Object.is(value, -0) ? '-' : '';
+	const magnitude = Math.abs(value);
+	if (magnitude === 0) return `${sign}0`;
+	const [mantissa, exponentText] = magnitude.toExponential().split('e');
+	const digits = mantissa.replace('.', '');
+	const exponent = Number(exponentText);
+	if (magnitude < 1e-6 || magnitude >= 1e21) {
+		const fraction = digits.length > 1 ? `.${digits.slice(1)}` : '';
+		return `${sign}${digits[0]}${fraction}e${exponent < 0 ? '-' : '+'}${Math.abs(exponent)}`;
+	}
+	const point = exponent + 1;
+	if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
+	if (point >= digits.length) return `${sign}${digits}${'0'.repeat(point - digits.length)}`;
+	return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
 function hclValue(value: unknown): string {
 	if (typeof value === 'string') return JSON.stringify(value);
-	if (typeof value === 'boolean' || typeof value === 'number') return String(value);
+	if (typeof value === 'boolean' || value instanceof CtyNumber) return String(value);
 	if (value === null) return 'null';
 	if (Array.isArray(value)) return `[${value.map(hclValue).join(', ')}]`;
 	if (typeof value === 'object') return `{ ${Object.entries(value as Record<string, unknown>).map(([key, item]) => `${key} = ${hclValue(item)}`).join(', ')} }`;
@@ -1334,7 +1389,7 @@ export async function stackGenerate(argv: string[]): Promise<number> {
 			await copyDirectory(realSource, targetDir);
 			const values = await evaluate('values');
 			if (values !== undefined) {
-				if (values === null || typeof values !== 'object' || Array.isArray(values)) throw new Error(`${block.value} values must evaluate to an object`);
+				if (!isRecord(values)) throw new Error(`${block.value} values must evaluate to an object`);
 				const entries = Object.entries(values as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));
 				const width = Math.max(...entries.map(([key]) => key.length));
 				const valuesText = '# Auto-generated by the terragrunt.stack.hcl file by Terragrunt. Do not edit manually\n' + entries.map(([key, value]) => `${key.padEnd(width)} = ${hclValue(value)}`).join('\n') + '\n';
@@ -1420,14 +1475,14 @@ async function renderConfig(argv: string[]): Promise<number> {
 	if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Render configuration is outside the working directory: ${configPath}`);
 	const content = await fs.readFile(realConfig, 'utf8');
 	if (realConfig.endsWith('.json')) {
-		const parsed: unknown = JSON.parse(content);
+		const parsed: unknown = parseJsonDocument(content);
 		validateJSONShape(parsed, path.basename(realConfig));
-		process.stdout.write(`${JSON.stringify(parsed)}\n`);
+		process.stdout.write(`${renderedJson(parsed)}\n`);
 		return 0;
 	}
 	const evaluator = evaluatorFor({terraformCommand: 'render', partialRender: true});
 	const result = await evaluator.evaluateRenderedConfig(realConfig, content, root);
-	process.stdout.write(`${JSON.stringify(runtimeValueToPlain(result))}\n`);
+	process.stdout.write(`${renderedJson(runtimeValueToPlain(result))}\n`);
 	const unresolved = evaluator.unresolvedRenderFields();
 	for (const entry of unresolved) {
 		process.stderr.write(`unresolved ${entry.field} in ${entry.file}: ${entry.reason}\n`);
@@ -1436,9 +1491,9 @@ async function renderConfig(argv: string[]): Promise<number> {
 }
 
 function generatedEntries(value: unknown): Array<[string, Record<string, unknown>]> {
-	if (value === null || typeof value !== 'object' || Array.isArray(value)) return [];
+	if (!isRecord(value)) return [];
 	return Object.entries(value as Record<string, unknown>).map(([name, entry]) => {
-		if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`generate "${name}" must evaluate to an object`);
+		if (!isRecord(entry)) throw new Error(`generate "${name}" must evaluate to an object`);
 		return [name, entry as Record<string, unknown>];
 	});
 }
@@ -1642,16 +1697,16 @@ async function dependencyOutputs(
 	if (!result.stdout.trim()) return unreadable('output command returned empty JSON');
 	let raw: unknown;
 	try {
-		raw = JSON.parse(result.stdout);
+		raw = parseJsonDocument(result.stdout);
 	} catch {
 		return unreadable('output command returned output that is not JSON');
 	}
-	if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+	if (!isRecord(raw)) {
 		return unreadable('output command returned an invalid output map');
 	}
 	const outputs = new Map<string, RuntimeValue<ValueType>>();
 	for (const [key, entry] of Object.entries(raw)) {
-		if (entry === null || typeof entry !== 'object' || !('value' in entry)) {
+		if (!isRecord(entry) || !('value' in entry)) {
 			return unreadable(`output ${key} has no value`);
 		}
 		outputs.set(key, convertToRuntimeValue(entry.value));
@@ -1767,7 +1822,7 @@ function providerCommand(name: string, args: string[], workingDir: string): void
 
 function backendConfigObject(remoteState: Record<string, unknown>): Record<string, unknown> {
 	const config = remoteState.config;
-	if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new Error('remote_state.config must be an object');
+	if (!isRecord(config)) throw new Error('remote_state.config must be an object');
 	return config as Record<string, unknown>;
 }
 
@@ -2110,7 +2165,7 @@ async function catalogJSONL(argv: string[]): Promise<number> {
 	const evaluator = evaluatorFor();
 	const rendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(configPath, content, workingDir)) as Record<string, unknown>;
 	const catalog = rendered.catalog;
-	if (catalog === null || typeof catalog !== 'object' || Array.isArray(catalog)) throw new Error('catalog configuration is required');
+	if (!isRecord(catalog)) throw new Error('catalog configuration is required');
 	const urls = (catalog as Record<string, unknown>).urls;
 	if (!Array.isArray(urls) || urls.some(url => typeof url !== 'string')) throw new Error('catalog.urls must be a list of strings');
 	for (const source of urls as string[]) {
@@ -2226,7 +2281,7 @@ async function executeTerraformCommand(argv: string[]): Promise<number> {
 		const content = await fs.readFile(configFile, 'utf8');
 		let rendered: Record<string, unknown>;
 		if (configFile.endsWith('.json')) {
-			const parsed: unknown = JSON.parse(content);
+			const parsed: unknown = parseJsonDocument(content);
 			validateJSONShape(parsed, path.basename(configFile));
 			rendered = parsed as Record<string, unknown>;
 		} else {
@@ -2271,7 +2326,7 @@ async function executeTerraformCommand(argv: string[]): Promise<number> {
  * JSON would wrap it in quotes that become part of the value.
  */
 function inputVariables(inputs: unknown): Record<string, string> {
-	if (inputs === null || typeof inputs !== 'object' || Array.isArray(inputs)) return {};
+	if (!isRecord(inputs)) return {};
 	const variables: Record<string, string> = {};
 	for (const [name, value] of Object.entries(inputs as Record<string, unknown>)) {
 		if (value === undefined) continue;
@@ -2531,11 +2586,11 @@ async function dependencyOrderedFiles(files: string[]): Promise<string[]> {
 
 async function runHooks(rendered: Record<string, unknown>, hookName: 'before_hook' | 'after_hook' | 'error_hook', command: string, unitDir: string, workDir: string): Promise<void> {
 	const terraform = rendered.terraform;
-	if (terraform === null || typeof terraform !== 'object' || Array.isArray(terraform)) return;
+	if (!isRecord(terraform)) return;
 	const hooks = (terraform as Record<string, unknown>)[hookName];
-	if (hooks === null || typeof hooks !== 'object' || Array.isArray(hooks)) return;
+	if (!isRecord(hooks)) return;
 	for (const entry of Object.values(hooks as Record<string, unknown>)) {
-		if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`${hookName} entries must be objects`);
+		if (!isRecord(entry)) throw new Error(`${hookName} entries must be objects`);
 		const hook = entry as Record<string, unknown>;
 		const commands = hook.commands;
 		if (!Array.isArray(commands) || !commands.every(item => typeof item === 'string')) throw new Error(`${hookName}.commands must be a list of strings`);
