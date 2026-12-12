@@ -199,6 +199,20 @@ export interface DependencyRequest {
 /** A value a render cannot resolve: the field that reads it is omitted and reported rather than failing the render. */
 export class UnresolvedRenderValueError extends Error {}
 
+/** A fault in one step of a reference, such as an attribute its value does not have, reported where that step is. */
+class ReferenceStepError extends Error {
+	/**
+	 * Creates the error.
+	 *
+	 * @param message what went wrong.
+	 * @param step the index of the step at fault among the reference's parts, its root being 0.
+	 */
+	constructor(message: string, public readonly step: number) {
+		super(message);
+		this.name = 'ReferenceStepError';
+	}
+}
+
 /**
  * A fault in one expression of a configuration, so it can be reported where that expression is written: a local
  * that does not exist, an attribute a value does not have.
@@ -236,6 +250,47 @@ function nodeRange(node: TNode): Range | undefined {
 		start: { line: node.location.start.line - 1, character: node.location.start.column - 1 },
 		end: { line: node.location.end.line - 1, character: node.location.end.column - 1 }
 	};
+}
+
+/**
+ * The steps of a reference, its root first, each with the node naming it where the parser gives that step its own
+ * place in the file.
+ *
+ * @param node the reference.
+ * @returns the steps.
+ */
+function referenceSteps(node: TNode): { name: string; node?: TNode }[] {
+	const named = (child: TNode): TNode | undefined => child.children?.find(grandchild => grandchild.type === 'reference_identifier');
+	const chainSteps = (chain: TNode | undefined) =>
+		(chain?.children ?? []).map(segment => ({ name: String(segment.value ?? ''), node: segment }));
+	if (node.type === 'dependency_reference') {
+		const dependencyName = node.children?.find(child => child.type === 'dependency_name');
+		return [
+			{ name: 'dependency' },
+			{ name: String(dependencyName?.value ?? ''), node: dependencyName && named(dependencyName) },
+			...chainSteps(node.children?.find(child => child.type === 'access_chain'))
+		];
+	}
+	const steps: { name: string; node?: TNode }[] = [];
+	let hasNamespace = false;
+	for (const child of node.children ?? []) {
+		if (child.type === 'namespace') {
+			steps.push({ name: String(child.value ?? '') });
+			hasNamespace = true;
+		}
+	}
+	if (!hasNamespace && node.value !== undefined && node.value !== null) steps.push({ name: String(node.value) });
+	for (const child of node.children ?? []) {
+		if (
+			child.type === 'dependency_name' || child.type === 'module_name' || child.type === 'terraform_attribute' ||
+			child.type === 'path_attribute' || child.type === 'provider'
+		) {
+			steps.push({ name: String(child.value ?? ''), node: named(child) });
+		} else if (child.type === 'access_chain') {
+			steps.push(...chainSteps(child));
+		}
+	}
+	return steps;
 }
 
 /** The variables a `locals` block can read, as Terragrunt names them. */
@@ -2081,13 +2136,17 @@ export class ConfigEvaluator {
 			const frame = scope.comprehension[index];
 			if (!frame.has(namespace)) continue;
 			const value = frame.get(namespace)!;
-			return parts.length === 1 ? value : this.traverse(value, parts.slice(1));
+			return parts.length === 1 ? value : this.traverse(value, parts.slice(1), 1);
 		}
 
 		if (namespace === 'local') {
 			if (parts.length < 2) throw new Error('local reference requires a name');
+			// Terragrunt reports an undefined local read inside a locals block over the whole reference, and one read
+			// anywhere else at its name.
+			const insideLocals = (this.localResolutionPath.getStore() ?? []).length > 0;
+			if (!insideLocals && !scope.locals.has(parts[1])) throw new ReferenceStepError(`Undefined local value "${parts[1]}"`, 1);
 			const value = await this.resolveLocal(scope, parts[1]);
-			return this.traverse(value, parts.slice(2));
+			return this.traverse(value, parts.slice(2), 2);
 		}
 
 		if (namespace === 'include') {
@@ -2101,7 +2160,7 @@ export class ConfigEvaluator {
 		if (namespace === 'dependency') {
 			if (parts.length < 2) throw new Error('dependency reference requires a name');
 			const dependency = await this.dependencyValue(parts[1], scope);
-			return this.traverse(dependency, parts.slice(2));
+			return this.traverse(dependency, parts.slice(2), 2);
 		}
 
 		throw new Error(`Undefined reference "${parts.join('.')}"`);
@@ -2465,6 +2524,13 @@ export class ConfigEvaluator {
 		return locals;
 	}
 
+	/**
+	 * Resolves the part of an `include.<name>` reference after its name.
+	 *
+	 * @param include the include it names.
+	 * @param parts the steps after the include's name, which are the reference's parts from index 2.
+	 * @returns the value the steps lead to.
+	 */
 	private async resolveIncludePath(include: IncludeRef, parts: string[]): Promise<RuntimeValue<ValueType>> {
 		if (parts.length === 0) throw new Error('include reference requires a path');
 		const head = parts[0];
@@ -2476,15 +2542,15 @@ export class ConfigEvaluator {
 				return throughJsonValue(makeObjectValue(await this.localsMap(result.scope)));
 			}
 			const value = await this.resolveLocal(result.scope, parts[1]);
-			return this.traverse(throughJsonValue(value), parts.slice(2));
+			return this.traverse(throughJsonValue(value), parts.slice(2), 4);
 		}
 		if (head === 'inputs') {
 			if (!result.inputs) throw new Error(`include "${parts[1]}" has no inputs`);
-			return this.traverse(throughJsonValue(makeObjectValue(result.inputs)), parts.slice(1));
+			return this.traverse(throughJsonValue(makeObjectValue(result.inputs)), parts.slice(1), 3);
 		}
 		if (head === 'terraform') {
 			const value = await this.terraformObject(result.scope);
-			return this.traverse(value, parts.slice(1));
+			return this.traverse(value, parts.slice(1), 3);
 		}
 		const attrNode = result.scope.rootAttrs.get(head);
 		if (attrNode) return this.evalNode(attrNode, result.scope);
@@ -2505,15 +2571,22 @@ export class ConfigEvaluator {
 	 *
 	 * @param value the value the reference's root names.
 	 * @param parts the steps after the root.
+	 * @param firstStep the index of the first step among the reference's parts, its root being 0.
 	 * @returns the value the steps reach, carrying the sensitivity of every value along the way.
+	 * @throws ReferenceStepError naming the step that cannot be followed.
 	 */
-	private traverse(value: RuntimeValue<ValueType>, parts: string[]): RuntimeValue<ValueType> {
+	private traverse(value: RuntimeValue<ValueType>, parts: string[], firstStep: number): RuntimeValue<ValueType> {
 		let current = value;
-		for (const part of parts) {
+		for (const [offset, part] of parts.entries()) {
 			const base = selectable(current);
-			current = /^\d+$/u.test(part)
-				? indexValue(base, makeNumberValue(CtyNumber.parse(part)))
-				: attributeValue(base, part);
+			try {
+				current = /^\d+$/u.test(part)
+					? indexValue(base, makeNumberValue(CtyNumber.parse(part)))
+					: attributeValue(base, part);
+			} catch (error) {
+				if (!(error instanceof Error) || isDefect(error)) throw error;
+				throw new ReferenceStepError(error.message, firstStep + offset);
+			}
 		}
 		return current;
 	}
@@ -2719,7 +2792,7 @@ export class ConfigEvaluator {
 			}
 			case 'member_access': {
 				const member = String(node.children?.[1]?.value ?? '');
-				return this.traverse(await this.evalPartial(node.children?.[0], scope), member.split('.'));
+				return this.traverse(await this.evalPartial(node.children?.[0], scope), member.split('.'), 0);
 			}
 			case 'index_expression': {
 				const [collection, index] = await this.settleOperands([
@@ -2753,7 +2826,7 @@ export class ConfigEvaluator {
 			case 'module_reference':
 			case 'dependency_reference':
 			case 'path_reference':
-				return this.resolveReference(this.referenceParts(node), scope);
+				return this.atReferenceStep(node, scope, () => this.resolveReference(referenceSteps(node).map(step => step.name), scope));
 			case 'traversal_reference':
 				return this.resolveReference([String(node.value ?? '')], scope);
 			case 'for_expression': {
@@ -2777,35 +2850,26 @@ export class ConfigEvaluator {
 		}
 	}
 
-	private referenceParts(node: TNode): string[] {
-		if (node.type === 'dependency_reference') {
-			const dependencyName = node.children?.find(child => child.type === 'dependency_name')?.value;
-			const chain = node.children?.find(child => child.type === 'access_chain');
-			return [
-				'dependency',
-				String(dependencyName ?? ''),
-				...(chain?.children ?? []).map(segment => String(segment.value ?? ''))
-			];
+	/**
+	 * Resolves a reference so that a fault in one of its steps is reported where that step is written, from its dot to
+	 * its end, as Terragrunt reports it.
+	 *
+	 * @param node the reference.
+	 * @param scope the scope of the file it is written in.
+	 * @param resolve resolves it.
+	 * @returns its value.
+	 */
+	private async atReferenceStep(node: TNode, scope: Scope, resolve: () => Promise<RuntimeValue<ValueType>>): Promise<RuntimeValue<ValueType>> {
+		try {
+			return await resolve();
+		} catch (error) {
+			if (!(error instanceof ReferenceStepError)) throw error;
+			const stepNode = referenceSteps(node)[error.step]?.node;
+			const range = stepNode ? nodeRange(stepNode) : undefined;
+			if (!range) throw new Error(error.message, { cause: error });
+			const start = { line: range.start.line, character: Math.max(0, range.start.character - 1) };
+			throw new LocatedEvaluationError(error.message, scope.filePath, { start, end: range.end }, { cause: error });
 		}
-		const parts: string[] = [];
-		let hasNamespace = false;
-		for (const child of node.children ?? []) {
-			if (child.type === 'namespace') {
-				parts.push(String(child.value ?? ''));
-				hasNamespace = true;
-			}
-		}
-		if (!hasNamespace && node.value !== undefined && node.value !== null) parts.push(String(node.value));
-		for (const child of node.children ?? []) {
-			if (child.type === 'dependency_name' || child.type === 'module_name' || child.type === 'terraform_attribute' || child.type === 'path_attribute') {
-				parts.push(String(child.value ?? ''));
-			} else if (child.type === 'provider') {
-				parts.push(String(child.value ?? ''));
-			} else if (child.type === 'access_chain') {
-				for (const segment of child.children ?? []) parts.push(String(segment.value ?? ''));
-			}
-		}
-		return parts;
 	}
 
 	private async evalObject(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
