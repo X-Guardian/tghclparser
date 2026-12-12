@@ -1535,14 +1535,32 @@ describe('CLI configuration discovery', function () {
 			['', {TF_VAR_name: 'app'}],
 			[block('env_vars = { TF_VAR_name = "app" }')],
 			[block('arguments = ["-var=name=app"]')],
-			[block('arguments = ["-var-file=common.tfvars"]')],
+			[block('arguments = ["-var-file=live/app/common.tfvars"]')],
 			[block('required_var_files = ["${get_terragrunt_dir()}/common.tfvars"]')],
+			[block('required_var_files = ["live/app/common.tfvars"]')],
+			[block('optional_var_files = ["live/app/common.tfvars"]')],
 			['', {}, ['-var=name=app']],
-			['', {}, ['-var-file=live/app/common.tfvars']]
+			['', {}, ['--var=name=app']],
+			['', {}, ['-var-file=live/app/common.tfvars']],
+			['', {}, ['--var-file=live/app/common.tfvars']]
 		] as [string, Record<string, string>?, string[]?][]) {
 			const result = await validate(terraform, env, flags);
 			expect(result.status).to.equal(0, `${terraform} ${JSON.stringify(env)} ${JSON.stringify(flags)}: ${result.stderr}`);
 		}
+
+		const missingName = `${unit}: HCL validation error: Missing required module inputs: name\n`;
+		for (const flags of [['-var', 'name=app'], ['--var', 'name=app'], ['-var-file', 'live/app/common.tfvars'], ['--var-file', 'live/app/common.tfvars']]) {
+			const result = await validate('', {}, flags);
+			expect([result.status, result.stderr], flags.join(' ')).to.deep.equal([1, missingName]);
+		}
+
+		for (const attribute of ['arguments = ["-var-file=common.tfvars"]', 'required_var_files = ["common.tfvars"]']) {
+			const result = await validate(block(attribute));
+			expect(result.status, attribute).to.equal(1);
+			expect(result.stderr, attribute).to.contain(`var file ${path.join(root, 'common.tfvars')} could not be read`);
+		}
+		const optional = await validate(block('optional_var_files = ["common.tfvars"]'));
+		expect([optional.status, optional.stderr]).to.deep.equal([1, missingName]);
 
 		const quoted = await validate(block('arguments = ["-var=\'name\'=app"]'));
 		expect(quoted.status).to.equal(1);

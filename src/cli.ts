@@ -155,9 +155,10 @@ function usage(): string {
 		'                         variables of its module, fetching remote modules',
 		'  --strict               With --inputs, fail on inputs the module does',
 		'                         not declare',
-		'  -var=NAME=VALUE        With --inputs, count NAME as passed to every unit',
+		'  -var=NAME=VALUE        With --inputs, count NAME as passed to every unit;',
+		'                         --var=NAME=VALUE is the same',
 		'  -var-file=PATH         With --inputs, count the variables PATH sets as',
-		'                         passed to every unit',
+		'                         passed to every unit; --var-file=PATH is the same',
 		'  --ignore-included-inputs',
 		'                         With --inputs, do not report undeclared inputs',
 		'                         that only an included configuration sets',
@@ -2480,10 +2481,11 @@ async function loadUnits(units: string[], workingDir: string): Promise<Map<strin
  * `TF_VAR_` variables in the environment and in `extra_arguments` `env_vars`, `-var` and `-var-file` in
  * `extra_arguments` `arguments`, its `required_var_files` and the `optional_var_files` that exist, and the automatic
  * var files in the module and the unit directory, and `-var` and `-var-file` given to `hcl validate` itself. Every
- * `extra_arguments` block counts, whatever its commands.
+ * `extra_arguments` block counts, whatever its commands. A relative var file in `extra_arguments` is read from the
+ * directory `hcl validate` runs in, as Terragrunt reads it, not from the unit's.
  *
  * @param rendered the unit's rendered configuration.
- * @param unitDir directory of the unit; relative var files in the configuration are resolved against it.
+ * @param unitDir directory of the unit, whose automatic var files count.
  * @param moduleDir directory of the unit's module.
  * @param commandLine the `-var` and `-var-file` flags given to `hcl validate`, with each var file absolute.
  * @returns the names.
@@ -2503,11 +2505,11 @@ async function passedOutsideInputs(rendered: Record<string, unknown>, unitDir: s
 		const flags = varFlags(strings(extra.arguments));
 		for (const name of flags.vars) names.add(name);
 		varFiles.push(...flags.varFiles, ...strings(extra.required_var_files));
-		for (const file of strings(extra.optional_var_files)) if (await pathExists(path.resolve(unitDir, file))) varFiles.push(file);
+		for (const file of strings(extra.optional_var_files)) if (await pathExists(path.resolve(file))) varFiles.push(file);
 	}
 	for (const dir of new Set([moduleDir, unitDir])) varFiles.push(...await automaticVarFiles(dir));
 	for (const file of varFiles) {
-		const resolved = path.resolve(unitDir, file);
+		const resolved = path.resolve(file);
 		try {
 			for (const name of await varFileNames(resolved)) names.add(name);
 		} catch (error) {
@@ -2787,6 +2789,28 @@ function consumeAllowPaths(argv: string[]): string[] {
 	return remaining;
 }
 
+/**
+ * Separates the `-var` and `-var-file` flags passed on to OpenTofu from the options of `hcl validate`, as Terragrunt
+ * does. `--var=` and `--var-file=` are read as their single-dash forms. A flag written as two words, `-var NAME=VALUE`
+ * or `-var-file PATH` with one or two dashes, is passed on with its value but sets nothing Terragrunt counts.
+ *
+ * @param argv the arguments after `hcl validate`.
+ * @returns the options of `hcl validate`, and the `-var=` and `-var-file=` flags in their single-dash form.
+ */
+export function splitVarArguments(argv: readonly string[]): { options: string[]; varArguments: string[] } {
+	const options: string[] = [];
+	const varArguments: string[] = [];
+	const twoWordFlags = new Set(['-var', '-var-file', '--var', '--var-file']);
+	for (let index = 0; index < argv.length; index++) {
+		const argument = argv[index];
+		const singleDash = argument.startsWith('--var=') || argument.startsWith('--var-file=') ? argument.slice(1) : argument;
+		if (singleDash.startsWith('-var=') || singleDash.startsWith('-var-file=')) varArguments.push(singleDash);
+		else if (twoWordFlags.has(argument)) index++;
+		else options.push(argument);
+	}
+	return { options, varArguments };
+}
+
 async function main(argv: string[]): Promise<number> {
 	// Taken out before anything dispatches on argv[0], because it is a GLOBAL
 	// flag: every command below reads a configuration, and each one parses its
@@ -2849,10 +2873,10 @@ async function main(argv: string[]): Promise<number> {
 		return 0;
 	}
 	if (argv[0] !== 'hcl' || argv[1] !== 'validate') throw new Error('Unsupported command; use "tghclp hcl validate", "find", "list", "dag graph", or "info print"');
-	const isVarFlag = (argument: string) => argument.startsWith('-var=') || argument.startsWith('-var-file=');
-	const parsed = parseArgs(argv.slice(2).filter(argument => !isVarFlag(argument)));
+	const { options, varArguments } = splitVarArguments(argv.slice(2));
+	const parsed = parseArgs(options);
 	if (parsed === 'help') { console.log(usage()); return 0; }
-	const commandLineFlags = varFlags(argv.slice(2).filter(isVarFlag));
+	const commandLineFlags = varFlags(varArguments);
 	const commandLine = { vars: commandLineFlags.vars, varFiles: commandLineFlags.varFiles.map(file => path.resolve(file)) };
 	if (parsed.strict && !parsed.inputs) throw new Error('specifying --strict without --inputs is invalid');
 	if (parsed.ignoreIncludedInputs && !parsed.inputs) throw new Error('specifying --ignore-included-inputs without --inputs is invalid');
