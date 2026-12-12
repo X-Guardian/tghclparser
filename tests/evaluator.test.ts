@@ -3,7 +3,10 @@ import { generateKeyPairSync, publicEncrypt, constants } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import path from 'node:path';
 
-import { ConfigEvaluator, runtimeValueToPlain } from '../src/Evaluator';
+import { ConfigEvaluator } from '../src/Evaluator';
+import { makeArrayValue, makeSensitiveValue, makeStringValue } from '../src/functions/utils';
+import type { RuntimeValue, ValueType } from '../src/model';
+import { jsonText, plainValue } from './plain-values';
 import { ENCRYPTED_SOPS_JSON, ENCRYPTED_SOPS_YAML, withoutSops, withoutSopsKey } from './sops-fixture';
 
 describe('semantic configuration evaluation', () => {
@@ -59,7 +62,7 @@ describe('semantic configuration evaluation', () => {
 			].join('\n');
 			const result = await evaluator.evaluateUnit(configPath, content, process.cwd());
 			assert.equal(result.error, undefined);
-			return (runtimeValueToPlain(result.inputs!) as Record<string, unknown>).x;
+			return (plainValue(result.inputs!) as Record<string, unknown>).x;
 		};
 
 		it('reads an attribute of the variable', async () => {
@@ -156,7 +159,7 @@ describe('semantic configuration evaluation', () => {
 		const value = async (expression: string): Promise<unknown> => {
 			const result = await evaluate(expression);
 			assert.equal(result.error, undefined, expression);
-			return (runtimeValueToPlain(result.inputs!) as Record<string, unknown>).x;
+			return (plainValue(result.inputs!) as Record<string, unknown>).x;
 		};
 		/** The one fault an expression has, and the columns of line 2 it is written at. */
 		const fault = async (expression: string): Promise<[string, number, number]> => {
@@ -246,7 +249,7 @@ describe('semantic configuration evaluation', () => {
 			const rendered = async (template: string) => {
 				const result = await render(template);
 				assert.equal(result.error, undefined, template);
-				return (runtimeValueToPlain(result.inputs!) as Record<string, unknown>).x;
+				return (plainValue(result.inputs!) as Record<string, unknown>).x;
 			};
 			const refused = async (template: string) => {
 				const result = await render(template);
@@ -280,7 +283,7 @@ describe('semantic configuration evaluation', () => {
 		const rendered = async (content: string): Promise<unknown> => {
 			const result = await evaluate(content);
 			assert.equal(result.error, undefined, content);
-			return (runtimeValueToPlain(result.inputs!) as Record<string, unknown>).x;
+			return (plainValue(result.inputs!) as Record<string, unknown>).x;
 		};
 		const value = (expression: string) => rendered(`inputs = {\n  x = ${expression}\n}\n`);
 		/** The one fault an expression has, and the columns of line 2 it is written at. */
@@ -345,11 +348,102 @@ describe('semantic configuration evaluation', () => {
 		});
 	});
 
+	// Each case is what Terragrunt v1.2.2 gives, or refuses, for the same source: its HCL passes a template that is one
+	// interpolation and nothing else through as that interpolation's value, and converts every interpolation of any
+	// other template to a string, refusing what does not convert.
+	describe('template values', () => {
+		const evaluate = (content: string) => evaluator.evaluateUnit(configPath, content, process.cwd());
+		const rendered = async (content: string): Promise<unknown> => {
+			const result = await evaluate(content);
+			assert.equal(result.error, undefined, content);
+			return (plainValue(result.inputs!) as Record<string, unknown>).x;
+		};
+		const value = (expression: string) => rendered(`inputs = {\n  x = ${expression}\n}\n`);
+		/** The one fault an expression has, and the columns of line 2 it is written at. */
+		const fault = async (expression: string): Promise<[string, number, number]> => {
+			const result = await evaluate(`inputs = {\n  x = ${expression}\n}\n`);
+			assert.equal(result.valid, false, expression);
+			assert.equal(result.problems?.length, 1, `${expression}: ${result.error}`);
+			const [problem] = result.problems!;
+			assert.equal(problem.range.start.line, 1, expression);
+			return [problem.message, problem.range.start.character, problem.range.end.character];
+		};
+		const nullValue = 'The expression result is null. Cannot include a null value in a string template.';
+		const tuple = 'Cannot include the given value in a string template: string required, but have tuple.';
+		const object = 'Cannot include the given value in a string template: string required, but have object.';
+
+		it('gives a template that is one interpolation the value of its expression, with its type', async () => {
+			assert.deepEqual(await value('"${["a", 1]}"'), ['a', 1]);
+			assert.deepEqual(await value('"${ { a = 1 } }"'), { a: 1 });
+			assert.equal(await value('"${2}"'), 2);
+			assert.equal(await value('"${true}"'), true);
+			assert.equal(await value('"${null}"'), null);
+			assert.deepEqual(await value('"${~ ["a"] ~}"'), ['a']);
+			assert.deepEqual(await rendered([
+				'locals {',
+				'  zones = ["a", "b"]',
+				'  copy  = "${local.zones}"',
+				'}',
+				'inputs = { x = local.copy }'
+			].join('\n')), ['a', 'b']);
+		});
+
+		it('converts the values of a longer template to strings', async () => {
+			assert.equal(await value('"a${2}b${true}"'), 'a2btrue');
+			assert.equal(await value('"${"a"}${"b"}"'), 'ab');
+		});
+
+		it('refuses null in a longer template, where its expression is written', async () => {
+			assert.deepEqual(await fault('"a${null}"'), [nullValue, 10, 14]);
+			assert.deepEqual(await fault('"${null}b"'), [nullValue, 9, 13]);
+		});
+
+		it('refuses a collection in a longer template, where its expression is written', async () => {
+			assert.deepEqual(await fault('"a${["b"]}"'), [tuple, 10, 15]);
+			assert.deepEqual(await fault('"a${ { b = 1 } }"'), [object, 11, 20]);
+			// v1.2.2 says "list of string" and "map of string": values keep no list or map type of their own until the
+			// card "values keep cty's collection types" (PVTI_lAHOAHykxc4BqpFPzhKISso) gives them one.
+			assert.deepEqual(await fault('"a${tolist(["b"])}"'), [tuple, 10, 23]);
+			assert.deepEqual(await fault('"a${tomap({ b = "c" })}"'), [object, 10, 28]);
+		});
+
+		it('takes a literal a strip marker empties for a part, so the template is no longer one interpolation', async () => {
+			assert.deepEqual(await fault('" ${~ ["a"] }"'), [tuple, 12, 17]);
+			assert.deepEqual(await fault('"${ ["a"] ~} "'), [tuple, 10, 15]);
+		});
+
+		it('converts a heredoc\'s interpolation, its last line break being a part', async () => {
+			assert.equal(await value('<<EOT\n${2}\nEOT\n'), '2\n');
+			const result = await evaluate('inputs = {\n  x = <<EOT\n${["a"]}\nEOT\n}\n');
+			assert.equal(result.valid, false);
+			assert.equal(result.problems?.[0]?.message, tuple);
+		});
+
+		it('converts a lone interpolation in a directive\'s branch or loop, which is a template of its own', async () => {
+			assert.equal(await value('"%{ if true }${2}%{ endif }"'), '2');
+			assert.deepEqual(await fault('"%{ if true }${["a"]}%{ endif }"'), [tuple, 21, 26]);
+			assert.deepEqual(await fault('"%{ if true }${null}%{ endif }"'), [nullValue, 21, 25]);
+			assert.deepEqual(await fault('"%{ for x in [["a"]] }${x}%{ endfor }"'), [tuple, 30, 31]);
+			assert.deepEqual(await fault('"%{ for x in [null] }${x}%{ endfor }"'), [nullValue, 29, 30]);
+		});
+
+		it('keeps a sensitive value sensitive, passed through or rendered into a string', async () => {
+			const raw = async (expression: string) => {
+				const result = await evaluate(`inputs = {\n  x = ${expression}\n}\n`);
+				assert.equal(result.error, undefined, expression);
+				return (result.inputs!.value as Map<string, RuntimeValue<ValueType>>).get('x');
+			};
+			assert.deepEqual(await raw('"${sensitive(["a"])}"'), makeSensitiveValue(makeArrayValue([makeStringValue('a')])));
+			assert.deepEqual(await raw('"a${sensitive("b")}"'), makeSensitiveValue(makeStringValue('ab')));
+			assert.deepEqual(await raw('"%{ for x in ["a"] }${sensitive(x)}%{ endfor }"'), makeSensitiveValue(makeStringValue('a')));
+		});
+	});
+
 	describe('substr', () => {
 		const substr = async (args: string): Promise<unknown> => {
 			const result = await evaluator.evaluateUnit(configPath, `inputs = {\n  x = substr(${args})\n}\n`, process.cwd());
 			assert.equal(result.error, undefined);
-			return (runtimeValueToPlain(result.inputs!) as Record<string, unknown>).x;
+			return (plainValue(result.inputs!) as Record<string, unknown>).x;
 		};
 
 		it('takes a length from an offset', async () => {
@@ -398,7 +492,7 @@ describe('semantic configuration evaluation', () => {
 		const render = async (expression: string): Promise<unknown> => {
 			const result = await evaluator.evaluateUnit(configPath, `inputs = {\n  x = ${expression}\n}\n`, process.cwd());
 			assert.equal(result.error, undefined, expression);
-			return (runtimeValueToPlain(result.inputs!) as Record<string, unknown>).x;
+			return (plainValue(result.inputs!) as Record<string, unknown>).x;
 		};
 		const failure = async (expression: string): Promise<string> => {
 			const result = await evaluator.evaluateUnit(configPath, `inputs = {\n  x = ${expression}\n}\n`, process.cwd());
@@ -605,7 +699,7 @@ describe('semantic configuration evaluation', () => {
 				range: { start: { line: 1, character: 6 }, end: { line: 1, character: 16 } }
 			},
 			{
-				message: 'Arithmetic requires numbers',
+				message: 'Unsuitable value for right operand: a number is required.',
 				filePath: configPath,
 				range: { start: { line: 2, character: 6 }, end: { line: 2, character: 13 } }
 			}
@@ -674,7 +768,7 @@ describe('semantic configuration evaluation', () => {
 				'live/app/terragrunt.hcl': 'include "root" {\n  path   = find_in_parent_folders("root.hcl")\n  expose = true\n}\ninputs = { exposed = include.root.locals.relative }\n'
 			}, (root, result) => {
 				assert.equal(result.valid, true, result.error);
-				assert.deepEqual(runtimeValueToPlain(result.inputs!), {
+				assert.deepEqual(plainValue(result.inputs!), {
 					relative: 'live/app',
 					from: '../..',
 					parent: root,
@@ -709,7 +803,7 @@ describe('semantic configuration evaluation', () => {
 				'live/app/terragrunt.hcl': 'include "root" {\n  path = find_in_parent_folders("root.hcl")\n}\ninputs = { relative = path_relative_to_include(), parent = get_parent_terragrunt_dir() }\n'
 			}, (root, result) => {
 				assert.equal(result.valid, true, result.error);
-				assert.deepEqual(runtimeValueToPlain(result.inputs!), { relative: 'live/app', parent: root });
+				assert.deepEqual(plainValue(result.inputs!), { relative: 'live/app', parent: root });
 			});
 		});
 
@@ -717,14 +811,14 @@ describe('semantic configuration evaluation', () => {
 			const inputs = 'inputs = { relative = path_relative_to_include(), from = path_relative_from_include(), parent = get_parent_terragrunt_dir() }\n';
 			await withUnit({ 'live/app/terragrunt.hcl': inputs }, (root, result) => {
 				assert.equal(result.valid, true, result.error);
-				assert.deepEqual(runtimeValueToPlain(result.inputs!), { relative: '.', from: '.', parent: path.join(root, 'live', 'app') });
+				assert.deepEqual(plainValue(result.inputs!), { relative: '.', from: '.', parent: path.join(root, 'live', 'app') });
 			});
 			await withUnit({
 				'live/app/common.hcl': inputs,
 				'live/app/terragrunt.hcl': 'include "common" {\n  path = "common.hcl"\n}\n'
 			}, (root, result) => {
 				assert.equal(result.valid, true, result.error);
-				assert.deepEqual(runtimeValueToPlain(result.inputs!), { relative: '.', from: '.', parent: path.join(root, 'live', 'app') });
+				assert.deepEqual(plainValue(result.inputs!), { relative: '.', from: '.', parent: path.join(root, 'live', 'app') });
 			});
 		});
 
@@ -745,7 +839,7 @@ describe('semantic configuration evaluation', () => {
 				].join('\n')
 			}, (root, result) => {
 				assert.equal(result.valid, true, result.error);
-				assert.deepEqual(runtimeValueToPlain(result.inputs!), {
+				assert.deepEqual(plainValue(result.inputs!), {
 					root_relative: 'live/app',
 					root_from: '../..',
 					root_parent: root,
@@ -779,7 +873,7 @@ describe('semantic configuration evaluation', () => {
 				'live/app/terragrunt.hcl': 'include "root" {\n  path = find_in_parent_folders("root.hcl")\n}\ninputs = { value = path_relative_to_include("region") }\n'
 			}, (_root, result) => {
 				assert.equal(result.valid, true, result.error);
-				assert.deepEqual(runtimeValueToPlain(result.inputs!), { value: 'live/app' });
+				assert.deepEqual(plainValue(result.inputs!), { value: 'live/app' });
 			});
 		});
 	});
@@ -860,7 +954,7 @@ describe('semantic configuration evaluation', () => {
 
 			const result = await evaluator.evaluateUnit(configPath, content, unitDir);
 			assert.equal(result.valid, true, result.error);
-			assert.deepEqual(result.inputs ? runtimeValueToPlain(result.inputs) : undefined, {
+			assert.deepEqual(result.inputs ? plainValue(result.inputs) : undefined, {
 				root: path.join(projectRoot, 'root.hcl')
 			});
 		} finally {
@@ -887,7 +981,7 @@ describe('semantic configuration evaluation', () => {
 		});
 		const enabled = await enabledEvaluator.evaluateUnit(configPath, content, process.cwd());
 		assert.equal(enabled.valid, true);
-		assert.deepEqual(enabled.inputs ? runtimeValueToPlain(enabled.inputs) : undefined, {
+		assert.deepEqual(enabled.inputs ? plainValue(enabled.inputs) : undefined, {
 			merged: {
 				service: { retries: 3, mode: 'safe' },
 				values: [1, 2]
@@ -907,7 +1001,7 @@ describe('semantic configuration evaluation', () => {
 }`;
 		const result = await evaluator.evaluateUnit(configPath, content, process.cwd());
 		assert.equal(result.valid, true);
-		const plain = result.inputs ? runtimeValueToPlain(result.inputs) as Record<string, unknown> : {};
+		const plain = result.inputs ? plainValue(result.inputs) as Record<string, unknown> : {};
 		assert.equal(typeof plain.compressed, 'string');
 		assert.equal(gunzipSync(Buffer.from(String(plain.compressed), 'base64')).toString(), 'hello');
 		assert.match(String(plain.password_hash), /^\$2[aby]\$10\$/u);
@@ -962,7 +1056,7 @@ describe('semantic configuration evaluation', () => {
 		const results = await Promise.all([0, 1, 2].map(() => evaluator.evaluateUnit(configPath, content, process.cwd())));
 		for (const result of results) {
 			assert.equal(result.valid, true, result.error);
-			assert.deepEqual(runtimeValueToPlain(result.inputs!), { a: 'X' });
+			assert.deepEqual(plainValue(result.inputs!), { a: 'X' });
 		}
 	});
 
@@ -1022,7 +1116,7 @@ describe('semantic configuration evaluation', () => {
 			].join('\n');
 			await fs.writeFile(unitPath, unit);
 
-			const rendered = runtimeValueToPlain(
+			const rendered = plainValue(
 				await evaluator.evaluateRenderedConfig(unitPath, unit, unitDir)
 			) as Record<string, unknown>;
 			const generate = rendered.generate as Record<string, Record<string, unknown>>;
@@ -1071,7 +1165,7 @@ describe('semantic configuration evaluation', () => {
 			});
 			const allowed = await permitting.evaluateUnit(configPath, content, workspace);
 			assert.equal(allowed.valid, true, allowed.error);
-			const plain = allowed.inputs ? runtimeValueToPlain(allowed.inputs) as Record<string, unknown> : {};
+			const plain = allowed.inputs ? plainValue(allowed.inputs) as Record<string, unknown> : {};
 			assert.equal(plain.name, 'from-outside');
 
 			// Permitting one directory does not permit its neighbours.
@@ -1105,7 +1199,7 @@ describe('semantic configuration evaluation', () => {
 		].join('\n');
 		const result = await evaluator.evaluateUnit(configPath, content, process.cwd());
 		assert.equal(result.error, undefined);
-		assert.deepEqual(runtimeValueToPlain(result.inputs!), { plain: 'a\nb\n', flush: 'a\nb\n', empty: '' });
+		assert.deepEqual(plainValue(result.inputs!), { plain: 'a\nb\n', flush: 'a\nb\n', empty: '' });
 	});
 
 	it('reduces the template escapes the way Terragrunt does', async () => {
@@ -1141,7 +1235,7 @@ describe('semantic configuration evaluation', () => {
 			const content = `inputs = { value = "${authored}" }`;
 			const result = await evaluator.evaluateUnit(configPath, content, process.cwd());
 			assert.equal(result.valid, true, `${authored}: ${result.error}`);
-			const plain = result.inputs ? runtimeValueToPlain(result.inputs) as Record<string, unknown> : {};
+			const plain = result.inputs ? plainValue(result.inputs) as Record<string, unknown> : {};
 			assert.equal(plain.value, expected, `authored ${authored}`);
 		}
 
@@ -1158,7 +1252,7 @@ describe('semantic configuration evaluation', () => {
 		].join('\n');
 		const result = await evaluator.evaluateUnit(configPath, heredoc, process.cwd());
 		assert.equal(result.valid, true, result.error);
-		const plain = result.inputs ? runtimeValueToPlain(result.inputs) as Record<string, unknown> : {};
+		const plain = result.inputs ? plainValue(result.inputs) as Record<string, unknown> : {};
 		assert.match(String(plain.value), /a = \$\{foo\.bar\}/u, 'the interpolation escape is reduced in a heredoc');
 		assert.match(String(plain.value), /b = %\{if y\}/u, 'and so is the directive escape');
 	});
@@ -1195,7 +1289,7 @@ describe('semantic configuration evaluation', () => {
 			const unit = 'include "root" {\n  path = find_in_parent_folders("terragrunt.hcl")\n}\n';
 			await fs.writeFile(unitPath, unit);
 
-			const rendered = runtimeValueToPlain(
+			const rendered = plainValue(
 				await evaluator.evaluateRenderedConfig(unitPath, unit, unitDir)
 			) as Record<string, unknown>;
 			const generate = rendered.generate as Record<string, Record<string, unknown>>;
@@ -1239,7 +1333,7 @@ describe('semantic configuration evaluation', () => {
 
 			const result = await evaluator.evaluateUnit(unitPath, unit, root);
 			assert.equal(result.valid, true, result.error);
-			assert.deepEqual(result.inputs ? runtimeValueToPlain(result.inputs) : undefined, {
+			assert.deepEqual(result.inputs ? plainValue(result.inputs) : undefined, {
 				id: '123456789012'
 			});
 		} finally {
@@ -1275,7 +1369,7 @@ describe('semantic configuration evaluation', () => {
 
 			const result = await evaluator.evaluateUnit(unitPath, unit, root);
 			assert.equal(result.valid, true, result.error);
-			assert.deepEqual(result.inputs ? runtimeValueToPlain(result.inputs) : undefined, {
+			assert.deepEqual(result.inputs ? plainValue(result.inputs) : undefined, {
 				tags: ['account:platform', 'region:eu-west-2']
 			});
 		} finally {
@@ -1364,7 +1458,7 @@ describe('semantic configuration evaluation', () => {
 
 			const result = await evaluator.evaluateUnit(unitPath, unit, root);
 			assert.equal(result.valid, true, result.error);
-			assert.deepEqual(result.inputs ? runtimeValueToPlain(result.inputs) : undefined, {
+			assert.deepEqual(result.inputs ? plainValue(result.inputs) : undefined, {
 				site: 'datadoghq.eu'
 			});
 		} finally {
@@ -1397,7 +1491,7 @@ describe('semantic configuration evaluation', () => {
 
 			const result = await evaluator.evaluateUnit(unitPath, unit, root);
 			assert.equal(result.valid, true, result.error);
-			assert.deepEqual(result.inputs ? runtimeValueToPlain(result.inputs) : undefined, {
+			assert.deepEqual(result.inputs ? plainValue(result.inputs) : undefined, {
 				marker: 'from-unit'
 			});
 		} finally {
@@ -1431,7 +1525,7 @@ describe('semantic configuration evaluation', () => {
 
 			const result = await evaluator.evaluateUnit(path.join(unitDir, 'terragrunt.hcl'), unit, root);
 			assert.equal(result.valid, true, result.error);
-			assert.deepEqual(result.inputs ? runtimeValueToPlain(result.inputs) : undefined, {
+			assert.deepEqual(result.inputs ? plainValue(result.inputs) : undefined, {
 				marker: 'unit-repository'
 			});
 		} finally {
@@ -1535,7 +1629,7 @@ describe('semantic configuration evaluation', () => {
 			const result = await withoutSopsKey(() => reader.evaluateUnit(unitPath, sopsUnit, root));
 			assert.equal(result.valid, true, result.error);
 			const masked = { token: '(encrypted)', db: { password: '(encrypted)' } };
-			assert.deepEqual(runtimeValueToPlain(result.inputs!), { yaml: masked, json: masked, token: '(encrypted)' });
+			assert.deepEqual(plainValue(result.inputs!), { yaml: masked, json: masked, token: '(encrypted)' });
 			const inputs = result.inputs!.value as Map<string, unknown>;
 			assert.deepEqual(inputs.get('token'), { type: 'string', value: 'ENC[AES256_GCM,data:nq2Z7w==,iv:A1B2,tag:C3D4,type:str]', encrypted: true });
 
@@ -1681,7 +1775,7 @@ describe('semantic configuration evaluation', () => {
 							`inputs = { ${name} = ${expression} }`
 						].join('\n');
 						const result = await evaluateWithoutKey(root, unit);
-						assert.equal(result.valid, false, JSON.stringify(result.inputs ? runtimeValueToPlain(result.inputs) : null));
+						assert.equal(result.valid, false, JSON.stringify(result.inputs ? plainValue(result.inputs) : null));
 						assert.equal(result.unresolved, true, result.error);
 						assert.match(result.error ?? '', /could not be decrypted/);
 					} finally {
@@ -1713,7 +1807,7 @@ describe('semantic configuration evaluation', () => {
 				].join('\n');
 				const result = await evaluateWithoutKey(root, unit);
 				assert.equal(result.valid, true, result.error);
-				assert.deepEqual(runtimeValueToPlain(result.inputs!), {
+				assert.deepEqual(plainValue(result.inputs!), {
 					merged: { token: '(encrypted)', db: { password: '(encrypted)' }, region: 'eu-west-2' },
 					looked_up: '(encrypted)',
 					element: '(encrypted)',
@@ -1792,7 +1886,7 @@ describe('semantic configuration evaluation', () => {
 				for (const [name, [expression, expected]] of Object.entries(readable)) {
 					const result = await evaluateWithoutKey(root, [`locals { secrets = ${secrets} }`, `inputs = { ${name} = ${expression} }`].join('\n'));
 					assert.equal(result.valid, true, `${name}: ${result.error}`);
-					assert.deepEqual(runtimeValueToPlain(result.inputs!), { [name]: expected });
+					assert.deepEqual(plainValue(result.inputs!), { [name]: expected });
 				}
 
 				const unknown: Record<string, string> = {
@@ -1805,7 +1899,7 @@ describe('semantic configuration evaluation', () => {
 				};
 				for (const [name, expression] of Object.entries(unknown)) {
 					const result = await evaluateWithoutKey(root, [`locals { secrets = ${secrets} }`, `inputs = { ${name} = ${expression} }`].join('\n'));
-					assert.equal(result.valid, false, `${name}: ${JSON.stringify(result.inputs ? runtimeValueToPlain(result.inputs) : null)}`);
+					assert.equal(result.valid, false, `${name}: ${result.inputs ? jsonText(result.inputs) : 'null'}`);
 					assert.equal(result.unresolved, true, `${name}: ${result.error}`);
 				}
 
@@ -1841,7 +1935,7 @@ describe('semantic configuration evaluation', () => {
 				await fs.writeFile(unitPath, unit);
 				const reader = encryptedReader(true);
 				const rendered = await withoutSopsKey(() => reader.evaluateRenderedConfig(unitPath, unit, root));
-				const plain = runtimeValueToPlain(rendered) as Record<string, unknown>;
+				const plain = plainValue(rendered) as Record<string, unknown>;
 				assert.deepEqual(plain.generate, { secret: { path: 'secret.txt' }, plain: { path: 'plain.txt', contents: 'plain' } });
 				assert.equal(Object.prototype.hasOwnProperty.call(plain, 'remote_state'), false, JSON.stringify(plain.remote_state));
 				assert.deepEqual(reader.unresolvedRenderFields().map(issue => issue.field).sort(), ['generate.secret.contents', 'remote_state']);
