@@ -1,5 +1,6 @@
 import type { Location, Position } from 'vscode-languageserver';
 
+import type { CtyNumber } from './cty-number';
 import type { LocationRange } from './parser';
 
 export class AnError extends Error {
@@ -74,6 +75,8 @@ export type TokenType =
 	| 'list_comprehension'
 	| 'map_comprehension'
 	| 'function_call'
+	// A call's final argument expanded with `...` into the elements of a list, set or tuple
+	| 'variadic_arguments'
 
 	// Inline function definitions
 	| 'inline_function'
@@ -89,8 +92,6 @@ export type TokenType =
 	// Directives
 	| 'if_directive'
 	| 'for_directive'
-	| 'else_directive'
-	| 'endif_directive'
 
 	// Comments and whitespace
 	| 'block_comment'
@@ -358,6 +359,21 @@ export interface FunctionDefinition {
 	deprecationMessage?: string;
 }
 
+/**
+ * The parameters go-cty declares for a function, which are all HCL reads to count a call's arguments: their names, in
+ * order, and whether a variadic parameter takes any after them. A function may refuse a count these allow, as range
+ * does, in its own words; {@link FunctionDefinition.parameters} describes the calls it accepts.
+ */
+export interface FunctionArity {
+	params: string[];
+	variadic: boolean;
+}
+
+/** A function Terragrunt itself defines. */
+export interface BuiltinFunctionDefinition extends FunctionDefinition {
+	arity: FunctionArity;
+}
+
 
 export interface ResolvedReference {
 	value: RuntimeValue<ValueType>;
@@ -380,7 +396,7 @@ export interface SopsRead {
 
 export type RuntimeValueType<T extends ValueType> =
 	T extends 'string' ? string :
-	T extends 'number' ? number :
+	T extends 'number' ? CtyNumber :
 	T extends 'boolean' ? boolean :
 	T extends 'null' ? null :
 	T extends 'array' ? RuntimeValue<ValueType>[] :
@@ -443,7 +459,11 @@ export interface FunctionContext {
 	 * directories of the configurations this one includes, by label.
 	 */
 	includes?: { original?: string; named: Map<string, string> };
-	repoRoot?: string;
+	/**
+	 * The run's Git repository roots by the directories walked to them, as Terragrunt memoizes them for a run, so a
+	 * repository made while the run goes on is not seen. Without it every lookup walks afresh.
+	 */
+	repoRoots?: Map<string, string>;
 	readTerragruntConfig?: (relativePath: string) => Promise<RuntimeValue<ValueType> | undefined>;
 	readTFVarsFile?: (relativePath: string) => Promise<RuntimeValue<ValueType> | undefined>;
 	runCommand?: (program: string, args: string[]) => Promise<string>;

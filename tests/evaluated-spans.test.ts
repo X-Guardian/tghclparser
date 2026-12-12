@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 
-import { ConfigEvaluator, runtimeValueToPlain } from '../src/Evaluator';
+import { ConfigEvaluator } from '../src/Evaluator';
+import { plainValue } from './plain-values';
 
 describe('evaluated spans', () => {
 	const evaluator = new ConfigEvaluator({
@@ -13,7 +14,7 @@ describe('evaluated spans', () => {
 
 	async function spans(content: string): Promise<Array<{ kind: string; text: string; value: unknown }>> {
 		const found = await evaluator.evaluatedSpans(configPath, content, process.cwd());
-		return found.map(span => ({ kind: span.kind, text: content.slice(span.start, span.end), value: runtimeValueToPlain(span.value) }));
+		return found.map(span => ({ kind: span.kind, text: content.slice(span.start, span.end), value: plainValue(span.value) }));
 	}
 
 	it('marks what had to be worked out and nothing the source already spells out', async () => {
@@ -83,12 +84,12 @@ describe('evaluated spans', () => {
 		].join('\n');
 
 		assert.deepEqual(await spans(content), [
-			{ kind: 'name', text: 'trimmed', value: 'indented' },
-			{ kind: 'expression', text: '<<-EOT\n    indented\n    EOT', value: 'indented' }
+			{ kind: 'name', text: 'trimmed', value: 'indented\n' },
+			{ kind: 'expression', text: '<<-EOT\n    indented\n    EOT', value: 'indented\n' }
 		]);
 	});
 
-	it('leaves out an expression that cannot be evaluated in the file scope, and keeps the one around it', async () => {
+	it('leaves out an expression that cannot be evaluated in the file scope, keeps the one around it, and gives the elements of its collection', async () => {
 		const content = [
 			'locals {',
 			'  names = ["a", "b"]',
@@ -99,7 +100,8 @@ describe('evaluated spans', () => {
 		assert.deepEqual(await spans(content), [
 			{ kind: 'name', text: 'loud', value: ['A', 'B'] },
 			{ kind: 'expression', text: '[for name in local.names : upper(name)]', value: ['A', 'B'] },
-			{ kind: 'expression', text: 'local.names', value: ['a', 'b'] }
+			{ kind: 'expression', text: 'local.names', value: ['a', 'b'] },
+			{ kind: 'elements', text: 'local.names', value: ['a', 'b'] }
 		]);
 	});
 

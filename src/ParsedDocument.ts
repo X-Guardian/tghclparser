@@ -3,10 +3,14 @@ import path from 'node:path';
 import type { CompletionItem, Diagnostic, DocumentLink, LocationLink, MarkupContent, Position } from 'vscode-languageserver';
 import { URI } from 'vscode-uri';
 
+import { CtyNumber } from './cty-number';
+import { comparison } from './cty-operations';
+import { coerceToString, makeStringValue, unwrapSensitive } from './functions/utils';
 import { readInlineFunction, synthesizeDefinition, tokenToNode } from './inline-functions';
 import type { FunctionContext, FunctionDefinition, ResolvedReference, RuntimeValue, TerragruntConfig, TokenType, ValueType } from './model';
 import { Token } from './model';
 import type { ModuleFileError, ModuleType, ModuleVariable } from './module-variables';
+import { conditionValue } from './functions/utils';
 import { TextChange } from './text-change';
 import { mergeObjectTypes, ValueTypeReader } from './value-types';
 import type { EvaluatedSpan } from './Evaluator';
@@ -385,22 +389,17 @@ export class ParsedDocument {
 	public setEvaluatedSpans(spans: EvaluatedSpan[]): void {
 		if (!this.parsed) return;
 		const names = new Map(spans.filter(span => span.kind === 'name').map(span => [`${span.start}:${span.end}`, span.value]));
-		const expressions = new Map(spans.filter(span => span.kind === 'expression').map(span => [`${span.start}:${span.end}`, span.value]));
+		const collections = new Map(spans.filter(span => span.kind === 'elements').map(span => [`${span.start}:${span.end}`, span.value]));
 		const forExpressions = new Map<number, EvaluatedForExpression>();
 		const visit = (node: any): void => {
 			if ((node.type === 'list_comprehension' || node.type === 'map_comprehension') && node.location) {
 				const children = node.children ?? [];
 				const variables = children[1]?.type === 'identifier' ? children.slice(0, 2) : children.slice(0, 1);
 				const collection = children[variables.length]?.location;
-				const value = collection && expressions.get(`${collection.start.offset}:${collection.end.offset}`);
-				// The elements in the order HCL visits them: an object's by key in lexical order.
-				const map = value?.type === 'object' || value?.type === 'block' ? value.value as Map<string, RuntimeValue<ValueType>> : undefined;
-				const elements = value?.type === 'array'
-					? value.value as RuntimeValue<ValueType>[]
-					: map
-						? [...map.keys()].sort().map(key => map.get(key)!)
-						: undefined;
-				if (elements) forExpressions.set(node.location.start.offset, { variable: String(variables.at(-1)?.value ?? ''), elements });
+				const elements = collection && collections.get(`${collection.start.offset}:${collection.end.offset}`);
+				if (elements?.type === 'array') {
+					forExpressions.set(node.location.start.offset, { variable: String(variables.at(-1)?.value ?? ''), elements: elements.value as RuntimeValue<ValueType>[] });
+				}
 			}
 			for (const child of node.children ?? []) visit(child);
 		};
@@ -653,41 +652,38 @@ export class ParsedDocument {
 				return await this.schema.getFunctionRegistry().evaluateFunction(funcName, args, context);
 			}
 			case 'interpolated_string': {
-				// Handle interpolated strings by evaluating each child and concatenating
+				// Handle interpolated strings by evaluating each child and concatenating. A part with no value here,
+				// such as a template directive, leaves the string with none, rather than with the text of the rest.
 				const parts: string[] = [];
 				for (const child of node.children) {
 					const evaluated = await this.evaluateValue(child);
-					if (evaluated) {
-						parts.push(this.coerceToString(evaluated));
-					}
+					if (!evaluated) return undefined;
+					parts.push(this.coerceToString(evaluated));
 				}
-				return {
-					type: 'string',
-					value: parts.join('')
-				};
+				return makeStringValue(parts.join(''));
 			}
 
 			case 'interpolation': {
 				if (node.children.length > 0) {
 					const evaluated = await this.evaluateValue(node.children[0]);
 					if (evaluated) {
-						return {
-							type: 'string',
-							value: this.coerceToString(evaluated)
-						};
+						return makeStringValue(this.coerceToString(evaluated));
 					}
 				}
-				return {
-					type: 'string',
-					value: ''
-				};
+				return makeStringValue('');
 			}
 			case 'ternary_expression': {
 				const [condition, trueExpr, falseExpr] = node.children;
 				const condValue = await this.evaluateValue(condition);
 				if (!condValue) return undefined;
 
-				const condBool = this.coerceToBool(condValue);
+				// A condition HCL refuses has no value to show.
+				let condBool: boolean;
+				try {
+					condBool = conditionValue(condValue);
+				} catch {
+					return undefined;
+				}
 				return condBool ?
 					await this.evaluateValue(trueExpr) :
 					await this.evaluateValue(falseExpr);
@@ -704,10 +700,7 @@ export class ParsedDocument {
 				return this.evaluateComparison(leftValue, rightValue, op.value);
 			}
 			case 'string_lit': {
-				return {
-					type: 'string',
-					value: String(node.value ?? '')
-				};
+				return makeStringValue(String(node.value ?? ''));
 			}
 
 			default: {
@@ -719,16 +712,11 @@ export class ParsedDocument {
 	private evaluateLiteral(node: Token): RuntimeValue<ValueType> | undefined {
 		switch (node.type) {
 			case 'string_lit': {
-				return {
-					type: 'string',
-					value: String(node.value ?? '')
-				};
+				return makeStringValue(String(node.value ?? ''));
 			}
 			case 'number_lit': {
-				return {
-					type: 'number',
-					value: Number(node.value)
-				};
+				const number = CtyNumber.tryParse(String(node.value));
+				return number ? { type: 'number', value: number } : undefined;
 			}
 			case 'boolean_lit': {
 				return {
@@ -747,71 +735,26 @@ export class ParsedDocument {
 		return undefined;
 	}
 
-	private coerceToBool(value: RuntimeValue<ValueType>): boolean {
-		switch (value.type) {
-			case 'boolean': {
-				return Boolean(value.value);
-			}
-			case 'string': {
-				return typeof value.value === 'string' && value.value.length > 0;
-			}
-			case 'number': {
-				return value.value !== 0;
-			}
-			case 'array': {
-				return Array.isArray(value.value) && value.value.length > 0;
-			}
-			case 'object':
-			case 'block': {
-				return value.value instanceof Map && value.value.size > 0;
-			}
-			default: {
-				return false;
-			}
-		}
-	}
 	private coerceToString(value: RuntimeValue<ValueType>): string {
-		switch (value.type) {
-			case 'string':
-			case 'number':
-			case 'boolean': {
-				return String(value.value);
-			}
-			case 'array': {
-				return Array.isArray(value.value) ? value.value.map(v => this.coerceToString(v)).join('') : '';
-			}
-			case 'object':
-			case 'block': {
-				if (value.value instanceof Map) {
-					const entries: string[] = [];
-					value.value.forEach((v, k) => {
-						entries.push(`${k}=${this.coerceToString(v)}`);
-					});
-					return entries.join(',');
-				}
-				return '';
-			}
-			default: {
-				return '';
-			}
-		}
+		return coerceToString(value);
 	}
-	private isPrimitiveValue(value: unknown): value is string | number | boolean | null {
+	private isPrimitiveValue(value: unknown): value is string | boolean | null {
 		return typeof value === 'string' ||
-			typeof value === 'number' ||
 			typeof value === 'boolean' ||
 			value === null;
 	}
 
-	private getPrimitiveValue(value: RuntimeValue<ValueType>): string | number | boolean | null {
+	/** A value in a few characters: a number as its decimal text, a collection as its elements joined or as JSON. */
+	private getPrimitiveValue(value: RuntimeValue<ValueType>): string | boolean | null {
 		if (!value) return null;
 
 		switch (value.type) {
-		case 'string':
 		case 'number':
+			return (value.value as CtyNumber).toString();
+		case 'string':
 		case 'boolean': {
 				const primitive = value.value;
-				if (typeof primitive === 'string' || typeof primitive === 'number' || typeof primitive === 'boolean') {
+				if (typeof primitive === 'string' || typeof primitive === 'boolean') {
 					return primitive;
 				}
 				return null;
@@ -829,7 +772,7 @@ export class ParsedDocument {
 			case 'object':
 			case 'block': {
 				if (!(value.value instanceof Map)) return null;
-				const obj: Record<string, string | number | boolean> = {};
+				const obj: Record<string, string | boolean> = {};
 				value.value.forEach((v, k) => {
 					const primitive = this.getPrimitiveValue(v);
 					if (primitive !== null) {
@@ -886,9 +829,13 @@ export class ParsedDocument {
 				const condValue = await this.evaluateValue(condition);
 				if (!condValue) return undefined;
 
-				const condBool = this.getPrimitiveValue(condValue);
-				if (condBool === null) return undefined;
-
+				// A condition HCL refuses has no value to show.
+				let condBool: boolean;
+				try {
+					condBool = conditionValue(condValue);
+				} catch {
+					return undefined;
+				}
 				return condBool ?
 					await this.evaluateValue(trueExpr) :
 					await this.evaluateValue(falseExpr);
@@ -916,50 +863,26 @@ export class ParsedDocument {
 			}
 		}
 
-		return {
-			type: 'string',
-			value: parts.join('')
-		};
+		return makeStringValue(parts.join(''));
 	}
 	private evaluateComparison(
 		left: RuntimeValue<ValueType> | undefined,
 		right: RuntimeValue<ValueType> | undefined,
 		operator: string
-	): RuntimeValue<'boolean'> {
-		if (!left || !right) {
+	): RuntimeValue<'boolean'> | undefined {
+		if (!left || !right || left.type === 'null' || right.type === 'null') {
 			return { type: 'boolean', value: false };
 		}
 
-		const leftValue = this.getPrimitiveValue(left);
-		const rightValue = this.getPrimitiveValue(right);
-
-		if (leftValue === null || rightValue === null) {
-			return { type: 'boolean', value: false };
+		// A comparison HCL refuses, such as an ordering of strings that are not numbers, has no value here, as an
+		// expression this reading cannot follow has none; the evaluator reports the fault.
+		let result: RuntimeValue<ValueType>;
+		try {
+			result = comparison(operator, left, right);
+		} catch {
+			return undefined;
 		}
-
-		let result = false;
-		switch (operator) {
-			case '==': {
-				result = leftValue === rightValue; break;
-			}
-			case '!=': {
-				result = leftValue !== rightValue; break;
-			}
-			case '<': {
-				result = leftValue < rightValue; break;
-			}
-			case '<=': {
-				result = leftValue <= rightValue; break;
-			}
-			case '>': {
-				result = leftValue > rightValue; break;
-			}
-			case '>=': {
-				result = leftValue >= rightValue; break;
-			}
-		}
-
-		return { type: 'boolean', value: result };
+		return { type: 'boolean', value: Boolean(unwrapSensitive(result).value) };
 	}
 	public async resolveReference(node: Token): Promise<ResolvedReference | undefined> {
 		const parts = this.buildReferencePath(node);
@@ -985,7 +908,7 @@ export class ParsedDocument {
 						}
 					};
 
-					const args = parts.slice(1).map(part => ({ type: 'string' as const, value: part }));
+					const args = parts.slice(1).map(makeStringValue);
 					const result = await registry.evaluateFunction(parts[0], args, context);
 					if (result) {
 						return { value: result, source: this.uri, found: true };

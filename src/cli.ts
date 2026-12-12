@@ -6,12 +6,14 @@ import {spawnSync} from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { URI } from 'vscode-uri';
 
 import { DiagnosticSeverity } from 'vscode-languageserver';
 
+import { CtyNumber } from './cty-number';
 import { ConfigEvaluator, UnresolvedDependencyOutputError, runtimeValueToPlain } from './Evaluator';
 import type { DependencyRequest } from './Evaluator';
-import { convertToRuntimeValue, makeObjectValue } from './functions/utils';
+import { compareStrings, convertToRuntimeValue, makeObjectValue, parseJsonDocument } from './functions/utils';
 import type { RuntimeValue, ValueType } from './model';
 import type { FunctionDefinition } from './model';
 import { ambientCredentials } from './credentials';
@@ -118,8 +120,13 @@ const fileNames = new Set([
 	'terragrunt.autoinclude.stack.hcl'
 ]);
 
+/** Whether a plain value is an object of attributes: not null, a list or a number. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof CtyNumber);
+}
+
 function validateJSONShape(value: unknown, fileName: string): void {
-	if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+	if (!isRecord(value)) {
 		throw new Error('JSON configuration must be an object');
 	}
 	if (fileName === 'terragrunt.values.hcl.json') return;
@@ -739,51 +746,46 @@ function printList(configs: DiscoveredConfig[], options: CLIOptions): void {
 		return;
 	}
 	if (format !== 'dot') throw new Error(`Unsupported list format ${format}`);
+	printDot(configs.map(config => ({path: config.path, dependencies: []})));
+}
+
+interface GraphComponent {
+	path: string;
+	dependencies: string[];
+}
+
+/** Writes components as Terragrunt's DOT renderer does: sorted by path, each followed by its edges. */
+function printDot(components: GraphComponent[]): void {
+	const byPath = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 	process.stdout.write('digraph {\n');
-	for (const config of configs) process.stdout.write(`\t${JSON.stringify(config.path)} ;\n`);
+	for (const component of [...components].sort((a, b) => byPath(a.path, b.path))) {
+		process.stdout.write(`\t"${component.path}" ;\n`);
+		for (const dependency of [...component.dependencies].sort(byPath)) process.stdout.write(`\t"${component.path}" -> "${dependency}";\n`);
+	}
 	process.stdout.write('}\n');
 }
 
-async function printDependencyGraph(workingDir: string): Promise<void> {
+/**
+ * Prints the discovered units and their dependencies the way Terragrunt's `dag graph` names them. Terragrunt names
+ * a unit by the path it walked to it and a dependency by its config_path with symlinks resolved, each relative to
+ * the working directory as given, so a dependency reached through a symlinked folder is the unit it resolves to.
+ * Only the discovered units and stacks are listed: neither the files they include nor a dependency outside the
+ * working directory is a node. Only a unit has dependency edges; a stack's components are not its dependencies.
+ */
+async function printDependencyGraph(workingDir: string, configs: DiscoveredConfig[]): Promise<void> {
 	const workspace = new Workspace();
 	workspace.setWorkspaceRoot(pathToFileURL(workingDir).toString());
-	const root = await workspace.refreshDependencyTree();
-	if (!root) throw new Error(`Unable to construct a configuration graph under ${workingDir}`);
-	const nodes: Array<{name: string; parent?: string}> = [];
-	const visit = (node: any, parent?: string): void => {
-		const fullPath = fileURLToPath(node.data.uri);
-		const configDir = node.type === 'workspace'
-			? undefined
-			: path.basename(fullPath).startsWith('terragrunt.')
-				? path.dirname(fullPath)
-				: fsSync.existsSync(path.join(fullPath, 'terragrunt.hcl')) ? fullPath : path.dirname(fullPath);
-		const name = configDir ? path.resolve(configDir) : undefined;
-		if (name) nodes.push({name, parent});
-		for (const child of node.children ?? []) visit(child, name);
-	};
-	visit(root);
-	// The tree is walked per path, not per node, so a unit reachable through
-	// more than one parent -- every unit that depends on `global`, say -- is
-	// pushed once per route and its edges repeat. A directory that resolves to
-	// the same config as its parent also produces an edge to itself. Both make
-	// the graph unreadable and neither says anything: dedupe, and drop the
-	// self-edges.
-	const declared = new Set<string>();
-	const edges = new Set<string>();
-	process.stdout.write('digraph {\n');
-	for (const node of nodes) {
-		if (declared.has(node.name)) continue;
-		declared.add(node.name);
-		process.stdout.write(`\t${JSON.stringify(node.name)} ;\n`);
-	}
-	for (const node of nodes) {
-		if (!node.parent || node.parent === node.name) continue;
-		const edge = `\t${JSON.stringify(node.parent)} -> ${JSON.stringify(node.name)} ;\n`;
-		if (edges.has(edge)) continue;
-		edges.add(edge);
-		process.stdout.write(edge);
-	}
-	process.stdout.write('}\n');
+	if (!await workspace.refreshDependencyTree()) throw new Error(`Unable to construct a configuration graph under ${workingDir}`);
+	const components = await Promise.all(configs.map(async config => {
+		if (config.type === 'stack') return {path: config.path, dependencies: []};
+		const relationships = workspace.getRelationships(URI.file(config.absPath).toString());
+		if (!relationships) throw new Error(`Discovered configuration ${config.absPath} is missing from the configuration graph`);
+		const dependencies = await Promise.all(relationships.dependencies.map(async uri =>
+			path.relative(workingDir, await fs.realpath(path.dirname(URI.parse(uri).fsPath)))
+		));
+		return {path: config.path, dependencies: [...new Set(dependencies)]};
+	}));
+	printDot(components);
 }
 
 function printInfo(command: string, workingDir: string): void {
@@ -1286,9 +1288,58 @@ function offsetPosition(content: string, offset: number): {line: number; charact
 	return {line: lines.length - 1, character: lines[lines.length - 1].length};
 }
 
+/**
+ * A rendered configuration as Terragrunt's `render --json` writes it: Terragrunt reads go-cty's JSON back with Go's
+ * encoding/json, which takes each number as the float64 nearest its decimal text, and writes that float64 in full
+ * digits, or with an exponent when it is below 1e-6 or from 1e21, and each object's keys in the order of their bytes.
+ *
+ * @param plain the configuration, as {@link runtimeValueToPlain} gives it.
+ * @returns the JSON text.
+ * @throws Error in Go's words for a number beyond the largest float64.
+ */
+function renderedJson(plain: unknown): string {
+	const write = (value: unknown, path: string): string => {
+		if (value instanceof CtyNumber) {
+			const text = value.toString();
+			const float = Number(text);
+			if (!Number.isFinite(float)) {
+				throw new Error(`json: cannot unmarshal number ${text} into Go struct field CtyJSONOutput.value${path} of type float64`);
+			}
+			return goJsonFloat(float);
+		}
+		if (Array.isArray(value)) return `[${value.map((item, index) => write(item, `${path}.${index}`)).join(',')}]`;
+		if (isRecord(value)) {
+			return `{${Object.keys(value).sort(compareStrings).map(key => `${JSON.stringify(key)}:${write(value[key], `${path}.${key}`)}`).join(',')}}`;
+		}
+		return JSON.stringify(value);
+	};
+	return write(plain, '');
+}
+
+/**
+ * A float64 as Go's encoding/json writes it: the fewest digits that read back to it, as strconv gives them and as
+ * JavaScript's toExponential gives them too, with an exponent below 1e-6 or from 1e21, written `e-7` or `e+21`.
+ */
+function goJsonFloat(value: number): string {
+	const sign = value < 0 || Object.is(value, -0) ? '-' : '';
+	const magnitude = Math.abs(value);
+	if (magnitude === 0) return `${sign}0`;
+	const [mantissa, exponentText] = magnitude.toExponential().split('e');
+	const digits = mantissa.replace('.', '');
+	const exponent = Number(exponentText);
+	if (magnitude < 1e-6 || magnitude >= 1e21) {
+		const fraction = digits.length > 1 ? `.${digits.slice(1)}` : '';
+		return `${sign}${digits[0]}${fraction}e${exponent < 0 ? '-' : '+'}${Math.abs(exponent)}`;
+	}
+	const point = exponent + 1;
+	if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
+	if (point >= digits.length) return `${sign}${digits}${'0'.repeat(point - digits.length)}`;
+	return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
 function hclValue(value: unknown): string {
 	if (typeof value === 'string') return JSON.stringify(value);
-	if (typeof value === 'boolean' || typeof value === 'number') return String(value);
+	if (typeof value === 'boolean' || value instanceof CtyNumber) return String(value);
 	if (value === null) return 'null';
 	if (Array.isArray(value)) return `[${value.map(hclValue).join(', ')}]`;
 	if (typeof value === 'object') return `{ ${Object.entries(value as Record<string, unknown>).map(([key, item]) => `${key} = ${hclValue(item)}`).join(', ')} }`;
@@ -1376,7 +1427,7 @@ export async function stackGenerate(argv: string[]): Promise<number> {
 			await copyDirectory(realSource, targetDir);
 			const values = await evaluate('values');
 			if (values !== undefined) {
-				if (values === null || typeof values !== 'object' || Array.isArray(values)) throw new Error(`${block.value} values must evaluate to an object`);
+				if (!isRecord(values)) throw new Error(`${block.value} values must evaluate to an object`);
 				const entries = Object.entries(values as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));
 				const width = Math.max(...entries.map(([key]) => key.length));
 				const valuesText = '# Auto-generated by the terragrunt.stack.hcl file by Terragrunt. Do not edit manually\n' + entries.map(([key, value]) => `${key.padEnd(width)} = ${hclValue(value)}`).join('\n') + '\n';
@@ -1462,14 +1513,14 @@ async function renderConfig(argv: string[]): Promise<number> {
 	if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Render configuration is outside the working directory: ${configPath}`);
 	const content = await fs.readFile(realConfig, 'utf8');
 	if (realConfig.endsWith('.json')) {
-		const parsed: unknown = JSON.parse(content);
+		const parsed: unknown = parseJsonDocument(content);
 		validateJSONShape(parsed, path.basename(realConfig));
-		process.stdout.write(`${JSON.stringify(parsed)}\n`);
+		process.stdout.write(`${renderedJson(parsed)}\n`);
 		return 0;
 	}
 	const evaluator = evaluatorFor({terraformCommand: 'render', partialRender: true});
 	const result = await evaluator.evaluateRenderedConfig(realConfig, content, root);
-	process.stdout.write(`${JSON.stringify(runtimeValueToPlain(result))}\n`);
+	process.stdout.write(`${renderedJson(runtimeValueToPlain(result))}\n`);
 	const unresolved = evaluator.unresolvedRenderFields();
 	for (const entry of unresolved) {
 		process.stderr.write(`unresolved ${entry.field} in ${entry.file}: ${entry.reason}\n`);
@@ -1478,9 +1529,9 @@ async function renderConfig(argv: string[]): Promise<number> {
 }
 
 function generatedEntries(value: unknown): Array<[string, Record<string, unknown>]> {
-	if (value === null || typeof value !== 'object' || Array.isArray(value)) return [];
+	if (!isRecord(value)) return [];
 	return Object.entries(value as Record<string, unknown>).map(([name, entry]) => {
-		if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`generate "${name}" must evaluate to an object`);
+		if (!isRecord(entry)) throw new Error(`generate "${name}" must evaluate to an object`);
 		return [name, entry as Record<string, unknown>];
 	});
 }
@@ -1610,26 +1661,17 @@ class EmptyRenderOutputs extends Map<string, RuntimeValue<ValueType>> {
 /**
  * The mocks a dependency block allows the running command to see.
  *
- * `mock_outputs_allowed_terraform_commands` is not optional in practice and is not defaulted here: terragrunt's own
- * default is every command, which means a mocked value can reach an `apply` and be written to real infrastructure. A
- * unit that wants mocks says which commands may see them.
+ * As in Terragrunt, `mock_outputs_allowed_terraform_commands` narrows the commands that may see the mocks, and a
+ * block that leaves it out, or sets it to an empty list, allows every command.
  *
  * @param request the dependency the evaluator found, with its evaluated mock settings.
  * @param terraformCommand the command being run.
  * @returns the mocked outputs, or undefined when there are none or the command may not see them.
- * @throws Error when the block declares mocks without naming the commands that may see them.
  */
 function allowedMocks(request: DependencyRequest, terraformCommand: string): Map<string, RuntimeValue<ValueType>> | undefined {
 	const mocks = request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
-	if (mocks !== undefined && request.mockOutputsAllowedTerraformCommands === undefined) {
-		throw new Error(
-			`dependency "${request.name}" in ${request.declaredIn} declares mock_outputs without ` +
-			'mock_outputs_allowed_terraform_commands. Name the commands that may ' +
-			'see invented values -- usually ["destroy", "plan", "validate"] -- so ' +
-			'an apply cannot write one to real infrastructure.'
-		);
-	}
-	if (mocks === undefined || !(request.mockOutputsAllowedTerraformCommands ?? []).includes(terraformCommand)) return undefined;
+	const allowed = request.mockOutputsAllowedTerraformCommands ?? [];
+	if (mocks === undefined || (allowed.length > 0 && !allowed.includes(terraformCommand))) return undefined;
 	return mocks;
 }
 
@@ -1693,16 +1735,16 @@ async function dependencyOutputs(
 	if (!result.stdout.trim()) return unreadable('output command returned empty JSON');
 	let raw: unknown;
 	try {
-		raw = JSON.parse(result.stdout);
+		raw = parseJsonDocument(result.stdout);
 	} catch {
 		return unreadable('output command returned output that is not JSON');
 	}
-	if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+	if (!isRecord(raw)) {
 		return unreadable('output command returned an invalid output map');
 	}
 	const outputs = new Map<string, RuntimeValue<ValueType>>();
 	for (const [key, entry] of Object.entries(raw)) {
-		if (entry === null || typeof entry !== 'object' || !('value' in entry)) {
+		if (!isRecord(entry) || !('value' in entry)) {
 			return unreadable(`output ${key} has no value`);
 		}
 		outputs.set(key, convertToRuntimeValue(entry.value));
@@ -1730,7 +1772,7 @@ async function dependencyOutputs(
 		if (absent.length > 0 && terraformCommand !== 'render') {
 			throw new Error(
 				`dependency "${name}" has no ${absent.join(', ')} to read from ${target}, ` +
-				`and its mock_outputs are allowed only for: ${allowed.join(', ') || '(none)'} ` +
+				`and its mock_outputs are allowed only for: ${allowed.join(', ')} ` +
 				`-- not ${terraformCommand || '(no command)'}.\n` +
 				'Apply that unit, or add this command to ' +
 				'mock_outputs_allowed_terraform_commands if an invented value is ' +
@@ -1818,7 +1860,7 @@ function providerCommand(name: string, args: string[], workingDir: string): void
 
 function backendConfigObject(remoteState: Record<string, unknown>): Record<string, unknown> {
 	const config = remoteState.config;
-	if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new Error('remote_state.config must be an object');
+	if (!isRecord(config)) throw new Error('remote_state.config must be an object');
 	return config as Record<string, unknown>;
 }
 
@@ -2161,7 +2203,7 @@ async function catalogJSONL(argv: string[]): Promise<number> {
 	const evaluator = evaluatorFor();
 	const rendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(configPath, content, workingDir)) as Record<string, unknown>;
 	const catalog = rendered.catalog;
-	if (catalog === null || typeof catalog !== 'object' || Array.isArray(catalog)) throw new Error('catalog configuration is required');
+	if (!isRecord(catalog)) throw new Error('catalog configuration is required');
 	const urls = (catalog as Record<string, unknown>).urls;
 	if (!Array.isArray(urls) || urls.some(url => typeof url !== 'string')) throw new Error('catalog.urls must be a list of strings');
 	for (const source of urls as string[]) {
@@ -2277,7 +2319,7 @@ async function executeTerraformCommand(argv: string[]): Promise<number> {
 		const content = await fs.readFile(configFile, 'utf8');
 		let rendered: Record<string, unknown>;
 		if (configFile.endsWith('.json')) {
-			const parsed: unknown = JSON.parse(content);
+			const parsed: unknown = parseJsonDocument(content);
 			validateJSONShape(parsed, path.basename(configFile));
 			rendered = parsed as Record<string, unknown>;
 		} else {
@@ -2322,7 +2364,7 @@ async function executeTerraformCommand(argv: string[]): Promise<number> {
  * JSON would wrap it in quotes that become part of the value.
  */
 function inputVariables(inputs: unknown): Record<string, string> {
-	if (inputs === null || typeof inputs !== 'object' || Array.isArray(inputs)) return {};
+	if (!isRecord(inputs)) return {};
 	const variables: Record<string, string> = {};
 	for (const [name, value] of Object.entries(inputs as Record<string, unknown>)) {
 		if (value === undefined) continue;
@@ -2694,11 +2736,11 @@ async function dependencyOrderedFiles(files: string[]): Promise<string[]> {
 
 async function runHooks(rendered: Record<string, unknown>, hookName: 'before_hook' | 'after_hook' | 'error_hook', command: string, unitDir: string, workDir: string): Promise<void> {
 	const terraform = rendered.terraform;
-	if (terraform === null || typeof terraform !== 'object' || Array.isArray(terraform)) return;
+	if (!isRecord(terraform)) return;
 	const hooks = (terraform as Record<string, unknown>)[hookName];
-	if (hooks === null || typeof hooks !== 'object' || Array.isArray(hooks)) return;
+	if (!isRecord(hooks)) return;
 	for (const entry of Object.values(hooks as Record<string, unknown>)) {
-		if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`${hookName} entries must be objects`);
+		if (!isRecord(entry)) throw new Error(`${hookName} entries must be objects`);
 		const hook = entry as Record<string, unknown>;
 		const commands = hook.commands;
 		if (!Array.isArray(commands) || !commands.every(item => typeof item === 'string')) throw new Error(`${hookName}.commands must be a list of strings`);
@@ -2788,7 +2830,7 @@ async function main(argv: string[]): Promise<number> {
 		const configs = (await Promise.all(roots.map(root => discoverConfigs(root, parsed.noHidden, parsed.workingDir)))).flat().sort((a, b) => a.path.localeCompare(b.path) || a.type.localeCompare(b.type));
 		if (configs.length === 0) throw new Error(`No Terragrunt configurations found under ${parsed.workingDir}`);
 		if (command === 'find') printFind(configs, parsed);
-		else if (parsed.dependencies && parsed.format === 'dot') await printDependencyGraph(parsed.workingDir);
+		else if (parsed.dependencies && parsed.format === 'dot') await printDependencyGraph(parsed.workingDir, configs);
 		else printList(configs, parsed);
 		return 0;
 	}
@@ -2797,7 +2839,7 @@ async function main(argv: string[]): Promise<number> {
 		const parsed = parseArgs(argv.slice(2));
 		if (parsed === 'help') { console.log(discoveryUsage('dag graph')); return 0; }
 		if (parsed.dependencies && parsed.format && parsed.format !== 'dot') throw new Error('--dependencies is only supported with DOT output');
-		await printDependencyGraph(parsed.workingDir);
+		await printDependencyGraph(parsed.workingDir, await discoverConfigs(parsed.workingDir, parsed.noHidden));
 		return 0;
 	}
 	if (argv[0] === 'info') {

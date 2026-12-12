@@ -60,7 +60,7 @@ variable "region" {
 		expect(result.variables.map(variable => variable.name)).to.deep.equal(['settings', 'tags', 'token', 'region']);
 
 		const [settings, tags, token, region] = result.variables;
-		expect(settings.description).to.equal('Service\nsettings');
+		expect(settings.description).to.equal('Service\nsettings\n');
 		expect(settings.typeText).to.equal('object({ name = string replicas = number })');
 		expect(settings.typeKind).to.equal('object');
 		expect(settings.type).to.deep.equal({
@@ -209,6 +209,28 @@ output "id" {
 		});
 		expect(outputs[2].type).to.deep.equal({ kind: 'object', text: 'object({ cidr = string })', attributes: [{ name: 'cidr', type: string, optional: false }] });
 		expect(outputs[3].type).to.deep.equal(any);
+	});
+
+	it('reads a template that is one interpolation as the type of its expression, and any other as a string', async () => {
+		await write('outputs.tf', `locals {
+  zones = ["a", "b"]
+}
+
+output "zones" {
+  value = "\${local.zones}"
+}
+
+output "label" {
+  value = "zone-\${local.zones[0]}"
+}`);
+
+		const { outputs } = await readModuleVariables(moduleDir);
+
+		const string = { kind: 'primitive', name: 'string', text: 'string' };
+		expect(outputs.map(output => [output.name, output.type])).to.deep.equal([
+			['zones', { kind: 'tuple', elements: [string, string], text: 'tuple' }],
+			['label', string]
+		]);
 	});
 
 	it('serves the cached result until a file changes or is added', async () => {

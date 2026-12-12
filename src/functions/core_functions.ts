@@ -3,8 +3,10 @@ import path from 'node:path';
 
 import { URI } from 'vscode-uri';
 
+import { base64GzipCompat } from '../gzip-compat';
 import type { FunctionContext, RuntimeValue, ValueType } from '../model';
-import { makeArrayValue, makeBooleanValue, makeObjectValue, makeStringValue } from './utils';
+import { goRepoRoot } from './git_repo_root';
+import { expectParams, makeArrayValue, makeBooleanValue, makeObjectValue, makeSensitiveValue, makeStringValue, unwrapSensitive } from './utils';
 
 const defaultRetryableErrors = [
 	'(?s).*Failed to load state.*tcp.*timeout.*',
@@ -56,19 +58,14 @@ const TerraformCommandsNeedParallelism = [
     'apply', 'plan', 'destroy',
 ];
 async function findParentWithFile(
-    startDir: string, 
-    filename: string, 
-    context: FunctionContext,
-    includeStart = true
+    startDir: string,
+    filename: string,
+    context: FunctionContext
 ): Promise<string | null> {
-    let currentDir = path.resolve(startDir);
     if (!context.fs?.access) {
 		throw new Error('Filesystem access is required to resolve parent files');
     }
-
-    if (!includeStart) {
-        currentDir = path.dirname(currentDir);
-    }
+    let currentDir = path.dirname(path.resolve(startDir));
 	const workspaceRoot = context.workspaceRoot ? path.resolve(context.workspaceRoot) : undefined;
 
     while (true) {
@@ -91,11 +88,26 @@ async function findParentWithFile(
     }
 }
 
-async function requireRepositoryRoot(context: FunctionContext): Promise<string> {
-	const currentDir = path.dirname(URI.parse(context.document.uri).fsPath);
-	const marker = await findParentWithFile(currentDir, '.git', context, true);
-	if (!marker) throw new Error(`No Git repository contains ${currentDir}`);
-	return path.dirname(marker);
+// The directory Terragrunt's repository-root functions answer for: the unit's,
+// in a configuration the unit includes as well.
+function repositoryWorkingDirectory(context: FunctionContext): string {
+	return context.terragruntDir ?? path.dirname(URI.parse(context.document.uri).fsPath);
+}
+
+async function topLevelDirectory(workingDirectory: string, context: FunctionContext): Promise<string> {
+	try {
+		return await goRepoRoot(workingDirectory, context.environmentVariables, context.repoRoots);
+	} catch (error) {
+		throw new Error(`getting git top level dir: ${(error as Error).message}`, { cause: error });
+	}
+}
+
+// Go's filepath.Rel: "." for the same directory, and a failure for paths with
+// no relative path between them, such as two Windows volumes.
+function goRelative(base: string, target: string, failure: string): string {
+	const relative = path.relative(base, target);
+	if (path.isAbsolute(relative)) throw new Error(`${failure}: Rel: can't make ${target} relative to ${base}`);
+	return relative || '.';
 }
 export const coreFunctionGroup = {
     namespace: 'core',
@@ -174,6 +186,7 @@ export const coreFunctionGroup = {
             args: RuntimeValue<ValueType>[],
             context: FunctionContext
         ): Promise<RuntimeValue<ValueType>> => {
+			expectParams(args, [0, 1, 2], 'find_in_parent_folders');
 			if (args.length > 0 && (args[0]?.type !== 'string' || !args[0].value)) {
 				throw new Error('find_in_parent_folders requires an explicit filename');
 			}
@@ -189,7 +202,7 @@ export const coreFunctionGroup = {
 			// A filename unique to the parent resolved fine, which is why this
 			// survived: it only bites when the two names agree, which is the
 			// case every real configuration hits.
-			const foundDir = await findParentWithFile(currentDir, fileToFind, context, false);
+			const foundDir = await findParentWithFile(currentDir, fileToFind, context);
                 
 			if (!foundDir) {
 				if (fallback !== undefined) {
@@ -253,22 +266,24 @@ export const coreFunctionGroup = {
 		get_repo_root: async (
 			_args: RuntimeValue<ValueType>[],
 			context: FunctionContext
-		): Promise<RuntimeValue<ValueType>> => makeStringValue(context.repoRoot ?? await requireRepositoryRoot(context)),
+		): Promise<RuntimeValue<ValueType>> => makeStringValue(await goRepoRoot(repositoryWorkingDirectory(context), context.environmentVariables, context.repoRoots)),
+		// The root comes with its links resolved and the working directory as
+		// written, so a unit reached through a link answers a path through it.
 		get_path_from_repo_root: async (
 			_args: RuntimeValue<ValueType>[],
 			context: FunctionContext
 		): Promise<RuntimeValue<ValueType>> => {
-			const currentDir = context.terragruntDir ?? path.dirname(URI.parse(context.document.uri).fsPath);
-			const repoRoot = context.repoRoot ?? await requireRepositoryRoot(context);
-			return makeStringValue(path.relative(repoRoot, currentDir) || '.');
+			const workingDirectory = repositoryWorkingDirectory(context);
+			const repoRoot = await topLevelDirectory(workingDirectory, context);
+			return makeStringValue(goRelative(repoRoot, workingDirectory, 'computing path relative to repo root'));
 		},
 		get_path_to_repo_root: async (
 			_args: RuntimeValue<ValueType>[],
 			context: FunctionContext
 		): Promise<RuntimeValue<ValueType>> => {
-			const currentDir = context.terragruntDir ?? path.dirname(URI.parse(context.document.uri).fsPath);
-			const repoRoot = context.repoRoot ?? await requireRepositoryRoot(context);
-			return makeStringValue(path.relative(currentDir, repoRoot) || '.');
+			const workingDirectory = repositoryWorkingDirectory(context);
+			const repoRoot = await topLevelDirectory(workingDirectory, context);
+			return makeStringValue(goRelative(workingDirectory, repoRoot, 'computing path to repo root'));
 		},
 
         get_working_dir: async (
@@ -281,9 +296,10 @@ export const coreFunctionGroup = {
             args: RuntimeValue<ValueType>[],
             context: FunctionContext
         ): Promise<RuntimeValue<ValueType>> => {
-            if (args.length === 0 || args[0].type !== 'string') {
-                throw new Error('get_env requires at least one string argument');
+            if (args.length < 1 || args.length > 2) {
+                throw new Error(`parsing get_env parameters: InvalidGetEnvParamsError: Expected one or two parameters (getEnv("<NAME>", "[DEFAULT]")) for get_env but got ${args.length}.`);
             }
+            if (args[0].type !== 'string') throw new Error('get_env requires a string argument');
 
             const envName = String(args[0].value);
 			const defaultValue = args[1]?.type === 'string' ? String(args[1].value) : undefined;
@@ -295,6 +311,7 @@ export const coreFunctionGroup = {
         },
         get_default_retryable_errors: async () => makeArrayValue(defaultRetryableErrors.map(makeStringValue)),
         constraint_check: async (args: RuntimeValue<ValueType>[]) => {
+            expectParams(args, [2], 'constraint_check');
             const version = String(args[0]?.value ?? '');
             const constraint = String(args[1]?.value ?? '');
             const actual = version.split('.').map(part => Number.parseInt(part, 10));
@@ -342,6 +359,24 @@ export const coreFunctionGroup = {
                 mergeRuntimeMaps(merged, argument.value as Map<string, RuntimeValue<ValueType>>);
             }
             return makeObjectValue(merged);
+        },
+        base64gzip_compat: async (
+            args: RuntimeValue<ValueType>[],
+            context: FunctionContext
+        ): Promise<RuntimeValue<ValueType>> => {
+            const [argument] = args;
+            const sensitive = (argument.type as string) === 'sensitive';
+            const value = unwrapSensitive(argument);
+            if (value.type === 'null') throw new Error('Invalid value for "str" parameter: argument must not be null.');
+            if (value.type !== 'string' && value.type !== 'number' && value.type !== 'boolean') {
+                throw new Error('Invalid value for "str" parameter: string required.');
+            }
+            if (!context.experiments?.includes('base64gzip-compat')) {
+                const configPath = URI.parse(context.document.uri).fsPath;
+                throw new Error(`base64gzip_compat in ${configPath} requires the 'base64gzip-compat' experiment; enable it with --experiment base64gzip-compat`);
+            }
+            const encoded = makeStringValue(base64GzipCompat(String(value.value)));
+            return sensitive ? makeSensitiveValue(encoded) : encoded;
         }
     }
 };
