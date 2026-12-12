@@ -6,7 +6,7 @@ import path from 'node:path';
 import { ConfigEvaluator } from '../src/Evaluator';
 import { makeArrayValue, makeSensitiveValue, makeStringValue } from '../src/functions/utils';
 import type { RuntimeValue, ValueType } from '../src/model';
-import { plainValue } from './plain-values';
+import { jsonText, plainValue } from './plain-values';
 import { ENCRYPTED_SOPS_JSON, ENCRYPTED_SOPS_YAML, withoutSops, withoutSopsKey } from './sops-fixture';
 
 describe('semantic configuration evaluation', () => {
@@ -1886,7 +1886,7 @@ describe('semantic configuration evaluation', () => {
 				for (const [name, [expression, expected]] of Object.entries(readable)) {
 					const result = await evaluateWithoutKey(root, [`locals { secrets = ${secrets} }`, `inputs = { ${name} = ${expression} }`].join('\n'));
 					assert.equal(result.valid, true, `${name}: ${result.error}`);
-					assert.deepEqual(runtimeValueToPlain(result.inputs!), { [name]: expected });
+					assert.deepEqual(plainValue(result.inputs!), { [name]: expected });
 				}
 
 				const unknown: Record<string, string> = {
@@ -1899,7 +1899,7 @@ describe('semantic configuration evaluation', () => {
 				};
 				for (const [name, expression] of Object.entries(unknown)) {
 					const result = await evaluateWithoutKey(root, [`locals { secrets = ${secrets} }`, `inputs = { ${name} = ${expression} }`].join('\n'));
-					assert.equal(result.valid, false, `${name}: ${JSON.stringify(result.inputs ? runtimeValueToPlain(result.inputs) : null)}`);
+					assert.equal(result.valid, false, `${name}: ${result.inputs ? jsonText(result.inputs) : 'null'}`);
 					assert.equal(result.unresolved, true, `${name}: ${result.error}`);
 				}
 
