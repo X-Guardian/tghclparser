@@ -552,6 +552,28 @@ function requiredValueNode(node: TNode, excludedType = 'attribute_identifier'): 
 	return value;
 }
 
+/**
+ * The values of every {@link EvaluationSlot} on an asynchronous chain. One storage serves every evaluator: Node before 24
+ * carries each AsyncLocalStorage that was ever entered into every promise made after, so a storage per evaluator made
+ * every evaluation slower by each evaluator made before it in the process.
+ */
+const evaluationSlots = new AsyncLocalStorage<ReadonlyMap<EvaluationSlot<unknown>, unknown>>();
+
+/** A value kept in asynchronous context, as an AsyncLocalStorage keeps it, in a storage shared by every evaluator. */
+class EvaluationSlot<T> {
+	/** The value the current asynchronous chain runs with, if it runs with one. */
+	getStore(): T | undefined {
+		return evaluationSlots.getStore()?.get(this) as T | undefined;
+	}
+
+	/** Runs `callback` with `value` as this slot's value, and every other slot's value as it is. */
+	run<R>(value: T, callback: () => R): R {
+		const values = new Map(evaluationSlots.getStore());
+		values.set(this, value);
+		return evaluationSlots.run(values, callback);
+	}
+}
+
 export class ConfigEvaluator {
 	private readonly schema = Schema.getInstance();
 	private readonly options: ConfigEvaluatorOptions;
@@ -581,7 +603,7 @@ export class ConfigEvaluator {
 	 * evaluations that run concurrently, and each is bounded by its own nesting,
 	 * not by the sum of everyone's.
 	 */
-	private readonly inlineCallDepth = new AsyncLocalStorage<number>();
+	private readonly inlineCallDepth = new EvaluationSlot<number>();
 	/**
 	 * The files being evaluated on this asynchronous evaluation chain, outermost first.
 	 *
@@ -591,7 +613,7 @@ export class ConfigEvaluator {
 	 * rather than per evaluator, so that two evaluations of the same file that
 	 * overlap are not taken for a file that includes itself.
 	 */
-	private readonly includeChain = new AsyncLocalStorage<readonly string[]>();
+	private readonly includeChain = new EvaluationSlot<readonly string[]>();
 	/**
 	 * Local-resolution ancestry for each asynchronous evaluation chain.
 	 *
@@ -599,14 +621,14 @@ export class ConfigEvaluator {
 	 * expressions awaiting the same local. Keeping ancestry in async context
 	 * preserves that distinction across every await.
 	 */
-	private readonly localResolutionPath = new AsyncLocalStorage<readonly LocalResolution[]>();
+	private readonly localResolutionPath = new EvaluationSlot<readonly LocalResolution[]>();
 	/** The unit the current evaluation serves; see {@link UnitContext}. */
-	private readonly unitContext = new AsyncLocalStorage<UnitContext>();
+	private readonly unitContext = new EvaluationSlot<UnitContext>();
 	/**
 	 * The dependency whose block is being evaluated on this asynchronous chain, so a block whose attributes read a
 	 * dependency is refused, as Terragrunt refuses it, instead of waiting on itself.
 	 */
-	private readonly dependencyResolutionPath = new AsyncLocalStorage<readonly string[]>();
+	private readonly dependencyResolutionPath = new EvaluationSlot<readonly string[]>();
 	/** `options.allowedPaths` after realpath, resolved on first use. */
 	private allowedPathsResolved: string[] | undefined;
 

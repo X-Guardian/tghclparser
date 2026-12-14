@@ -103,11 +103,16 @@ describe('each local is evaluated once per evaluation of its unit', function () 
 });
 
 describe('a for expression over thousands of items', function () {
-	this.timeout(20000);
+	this.timeout(60000);
 	const configPath = `${process.cwd()}/tests/evaluation-cost-fixture.hcl`;
 	const expression = 'join("", flatten([for p in range(3) : [for i in range(p*1024, p*1024+1024) : "${i}-${md5(tostring(i))};"]]))';
 
-	it('evaluates in well under a second, its numbers written as their shortest decimals', async () => {
+	it('evaluates in well under a second, its numbers written as their shortest decimals, however many evaluators ran before', async () => {
+		// A long-running process, such as a language server or a run over many units, evaluates with many evaluators.
+		for (let index = 0; index < 200; index++) {
+			const earlier = await evaluator().evaluateUnit(configPath, 'inputs = { x = upper("a") }', process.cwd());
+			assert.equal(earlier.valid, true, earlier.error);
+		}
 		const unitEvaluator = evaluator();
 		// The first evaluation loads the function modules, which is no part of the cost of the expression.
 		const warm = await unitEvaluator.evaluateUnit(configPath, 'inputs = { x = md5(tostring(1)) }', process.cwd());
