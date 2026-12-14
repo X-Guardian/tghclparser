@@ -13,8 +13,12 @@ describe('module inputs from terraform source', () => {
 	let directory: string;
 	let workspace: Workspace;
 
+	// The fixture lies in a directory reached through no link, as macOS's
+	// temporary folder under /var is not: get_repo_root answers with its links
+	// resolved, as Terragrunt's does, and a message names the module relative
+	// to the unit's directory as written.
 	beforeEach(async () => {
-		directory = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-inputs-'));
+		directory = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'tghclparser-inputs-'));
 		workspace = new Workspace();
 		workspace.setWorkspaceRoot(URI.file(directory).toString());
 		await fs.mkdir(path.join(directory, 'modules', 'app'), { recursive: true });
@@ -134,8 +138,81 @@ ${inputs}
   type = object({ enable = bool })
   default = { enable = false }
 }`);
-		const document = await openUnit(unit('"../../modules/app"', '  ipam = merge(local.defaults, { enable = true })'));
+		const document = await openUnit(unit('"../../modules/app"', '  ipam = local.defaults'));
 		expect(messages(document)).to.deep.equal([]);
+	});
+
+	it('checks the object literals passed to merge without reporting attributes the other arguments may set', async () => {
+		await fs.writeFile(path.join(directory, 'modules', 'app', 'variables.tf'), `variable "ipam" {
+  type = object({
+    enable = bool
+    name   = string
+    owners = optional(map(object({ email = string })))
+  })
+  default = null
+}
+
+variable "secrets" {
+  type    = object({ shared = map(string) })
+  default = null
+}`);
+		const document = await openUnit(unit('"../../modules/app"', `  ipam = merge(local.defaults, {
+    enable = true
+    typo   = 1
+  }, merge({ owners = { platform = { phone = "1" } } }))
+  secrets = {
+    shared = merge(local.shared, { key = "v" })
+  }`));
+		expect(document.getDiagnostics().map(diagnostic => [diagnostic.message, diagnostic.range.start.line, diagnostic.range.start.character])).to.deep.equal([
+			['Attribute "typo" is not declared by input ipam', 7, 4],
+			['Attribute "phone" is not declared by input ipam.owners["platform"]', 8, 37],
+			['Missing required attributes in ipam.owners["platform"]: email', 8, 24]
+		]);
+	});
+
+	it('documents a key inside an object literal passed to merge', async () => {
+		await fs.writeFile(path.join(directory, 'modules', 'app', 'variables.tf'), `variable "secrets" {
+  type = object({
+    shared    = map(string)
+    migration = optional(object({ user = string }))
+  })
+  sensitive = true
+}`);
+		const document = await openUnit(unit('"../../modules/app"', `  secrets = {
+    shared = merge(
+      local.shared,
+      {
+        key = "v"
+      }
+    )
+    migration = merge(local.migration, merge({ user = "u" }))
+  }`));
+
+		const mapKey = await document.getHoverInfo({ line: 9, character: 9 });
+		expect(mapKey?.value).to.include('## Input: secrets.shared.key');
+		expect(mapKey?.value).to.include('- *Type:* `string`');
+		expect(mapKey?.value).to.include('- *Required:* No');
+
+		const objectKey = await document.getHoverInfo({ line: 12, character: 48 });
+		expect(objectKey?.value).to.include('## Input: secrets.migration.user');
+		expect(objectKey?.value).to.include('- *Required:* Yes');
+
+		const local = await document.getHoverInfo({ line: 7, character: 8 });
+		expect(local?.value ?? '').not.to.include('## Input');
+	});
+
+	it('completes a merge argument from the variable type, skipping keys any literal argument already sets', async () => {
+		await fs.writeFile(path.join(directory, 'modules', 'app', 'variables.tf'), `variable "ipam" {
+  type = object({
+    enable      = optional(bool, false)
+    description = optional(string)
+    regions     = optional(list(string))
+  })
+  default = {}
+}`);
+		const document = await openUnit(unit('"../../modules/app"', '  ipam = merge({ enable = true }, local.defaults, {\n    \n  })'));
+		const items = await document.getCompletionsAtPosition({ line: 6, character: 4 });
+		expect(items.map(item => item.label)).to.deep.equal(['description', 'regions']);
 	});
 
 	it('documents a nested key from the variable type and shows an object type as a block', async () => {

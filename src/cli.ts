@@ -2727,6 +2727,54 @@ async function validateFile(
 	}];
 }
 
+/**
+ * Maps items through an async function with at most `limit` calls in flight.
+ *
+ * @param items the items to map.
+ * @param limit the most calls running at once.
+ * @param fn the function applied to each item, which settles its own failures: one it throws rejects the map at once.
+ * @param onResult called with each result and its index as soon as it is ready, in the order calls finish.
+ * @returns the results, in the order of `items`.
+ */
+export async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>, onResult?: (result: R, index: number) => void): Promise<R[]> {
+	const results = Array.from<R>({ length: items.length });
+	let next = 0;
+	const worker = async (): Promise<void> => {
+		while (next < items.length) {
+			const index = next++;
+			results[index] = await fn(items[index]);
+			onResult?.(results[index], index);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+	return results;
+}
+
+/** What validating one file gave: its findings, or why it could not be validated. */
+interface FileValidation {
+	findings: DiagnosticOutput[];
+	error?: unknown;
+}
+
+/**
+ * Puts results that arrive out of order back in order.
+ *
+ * @param emit called with each result once every result before it has been emitted.
+ * @returns a function to call with each result and its index, each index from 0 once.
+ */
+export function inOrder<R>(emit: (result: R) => void): (result: R, index: number) => void {
+	const waiting = new Map<number, R>();
+	let next = 0;
+	return (result, index) => {
+		waiting.set(index, result);
+		while (waiting.has(next)) {
+			const ready = waiting.get(next)!;
+			waiting.delete(next++);
+			emit(ready);
+		}
+	};
+}
+
 async function dependencyOrderedFiles(files: string[]): Promise<string[]> {
 	const byDirectory = new Map<string, string>();
 	for (const file of files) byDirectory.set(path.dirname(await fs.realpath(file)), file);
@@ -2910,33 +2958,51 @@ async function main(argv: string[]): Promise<number> {
 	const roots = parsed.paths.length > 0 ? parsed.paths.map(target => path.resolve(parsed.workingDir, target)) : [parsed.workingDir];
 	const files = (await Promise.all(roots.map(collectFiles))).flat().sort();
 	if (files.length === 0) throw new Error(`No Terragrunt HCL files found under ${parsed.workingDir}`);
-	const errors = await Promise.all(files.map(file => validateFile(file, parsed.workingDir, parsed.experiments, 'validate', true, parsed.offline)));
-	const diagnostics = errors.flat();
+	const fails = (item: DiagnosticOutput): boolean => item.severity === 'error' || parsed.strict;
+	const printed = new Set<string>();
+	const print = (items: DiagnosticOutput[]): void => {
+		if (parsed.json) return;
+		for (const item of items) {
+			if (!parsed.showConfigPath) process.stderr.write(`${item.range.filename}: ${item.summary}: ${item.detail}\n`);
+			else if (fails(item) && !printed.has(item.range.filename)) {
+				printed.add(item.range.filename);
+				process.stdout.write(`${item.range.filename}\n`);
+			}
+		}
+	};
+	// As Terragrunt does, a file that cannot be validated does not stop the others: its error is reported after every
+	// other file's findings.
+	const validate = async (file: string): Promise<FileValidation> => {
+		try {
+			return { findings: await validateFile(file, parsed.workingDir, parsed.experiments, 'validate', true, parsed.offline) };
+		} catch (error) {
+			return { findings: [], error };
+		}
+	};
+	const validations = await mapLimited(files, os.availableParallelism(), validate, inOrder(validation => print(validation.findings)));
+	const diagnostics = validations.flatMap(validation => validation.findings);
 	if (parsed.inputs) {
-		const units = files.filter((file, index) => path.basename(file) === 'terragrunt.hcl' && errors[index].length === 0);
+		const units = files.filter((file, index) => path.basename(file) === 'terragrunt.hcl' && validations[index].findings.length === 0 && validations[index].error === undefined);
 		const loaded = await loadUnits(units, parsed.workingDir);
 		for (const unit of units) {
-			diagnostics.push(...await checkInputs(unit, parsed.workingDir, loaded.get(unit)!, {
+			const findings = await checkInputs(unit, parsed.workingDir, loaded.get(unit)!, {
 				experiments: parsed.experiments,
 				readEncryptedSops: parsed.offline,
 				ignoreIncludedInputs: parsed.ignoreIncludedInputs,
 				commandLine
-			}));
+			});
+			print(findings);
+			diagnostics.push(...findings);
 		}
 	}
-	const failures = diagnostics.filter(item => item.severity === 'error' || parsed.strict);
-	if (parsed.showConfigPath) {
-		if (failures.length > 0) {
-			const paths = [...new Set(failures.map(item => item.range.filename))];
-			if (parsed.json) process.stdout.write(`${JSON.stringify(paths)}\n`);
-			else for (const file of paths) process.stdout.write(`${file}\n`);
-		}
-	} else if (parsed.json) {
-		if (diagnostics.length > 0) process.stdout.write(`${JSON.stringify(diagnostics)}\n`);
-	} else if (diagnostics.length > 0) {
-		for (const item of diagnostics) process.stderr.write(`${item.range.filename}: ${item.summary}: ${item.detail}\n`);
+	const failures = diagnostics.filter(fails);
+	if (parsed.json) {
+		const output = parsed.showConfigPath ? [...new Set(failures.map(item => item.range.filename))] : diagnostics;
+		if (output.length > 0) process.stdout.write(`${JSON.stringify(output)}\n`);
 	}
-	return failures.length === 0 ? 0 : 1;
+	const errors = validations.filter(validation => validation.error !== undefined).map(validation => validation.error);
+	for (const error of errors) process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+	return failures.length === 0 && errors.length === 0 ? 0 : 1;
 }
 
 /**
