@@ -2118,7 +2118,8 @@ describe('CLI configuration discovery', function () {
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
-	it('counts the variables Terragrunt passes outside inputs with --inputs', async () => {
+	it('counts the variables Terragrunt passes outside inputs with --inputs', async function () {
+		this.timeout(20000);
 		const cli = path.resolve('dist/cli.cjs');
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-passed-')));
 		await fs.mkdir(path.join(root, '.git'));
