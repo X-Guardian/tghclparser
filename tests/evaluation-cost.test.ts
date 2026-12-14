@@ -108,9 +108,10 @@ describe('a for expression over thousands of items', function () {
 	const expression = 'join("", flatten([for p in range(3) : [for i in range(p*1024, p*1024+1024) : "${i}-${md5(tostring(i))};"]]))';
 
 	it('evaluates in well under a second, its numbers written as their shortest decimals, however many evaluators ran before', async () => {
-		// A long-running process, such as a language server or a run over many units, evaluates with many evaluators.
+		// A long-running process, such as a language server or a run over many units, evaluates with many evaluators;
+		// get_working_dir() parses the unit again within its evaluation.
 		for (let index = 0; index < 200; index++) {
-			const earlier = await evaluator().evaluateUnit(configPath, 'inputs = { x = upper("a") }', process.cwd());
+			const earlier = await evaluator().evaluateUnit(configPath, 'inputs = { x = upper("a"), wd = get_working_dir() }', process.cwd());
 			assert.equal(earlier.valid, true, earlier.error);
 		}
 		const unitEvaluator = evaluator();

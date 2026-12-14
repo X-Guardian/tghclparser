@@ -127,17 +127,16 @@ describe('get_working_dir()', () => {
 		await write('live/attr/terragrunt.hcl', 'download_dir = "/attr/cache"\nterraform {\n  source = "git::https://example.com/org/mods.git//vpc"\n}\nlocals {\n  wd = get_working_dir()\n}\n');
 		await write('live/stub/terragrunt.hcl', 'terraform {\n  source = "git::https://example.com/org/${get_working_dir()}x.git//vpc"\n}\nlocals {\n  wd = get_working_dir()\n}\n');
 		await write('live/gcs/terragrunt.hcl', 'terraform {\n  source = "https://www.googleapis.com/storage/v1/bucket/mod.zip"\n}\nlocals {\n  wd = get_working_dir()\n}\n');
+		await write('live/unresolved/terragrunt.hcl', 'dependency "app" {\n  config_path = "../app"\n}\nlocals {\n  wd = get_working_dir()\n}\ninputs = {\n  id = dependency.app.outputs.id\n}\n');
 	});
 
 	after(async () => {
 		await fs.rm(root, { recursive: true, force: true });
 	});
 
-	/** The unit's configuration as render gives it, under the flags of `run` that settings stand for. */
-	async function render(unit: string, settings: Partial<RunSettings> = {}, warnings: string[] = []) {
-		const unitDir = path.join(root, unit);
-		const unitPath = path.join(unitDir, 'terragrunt.hcl');
-		const evaluator = new ConfigEvaluator({
+	/** An evaluator for a render of the unit in unitDir, under the flags of `run` that settings stand for. */
+	function renderEvaluator(unitDir: string, settings: Partial<RunSettings> = {}, warnings: string[] = []): ConfigEvaluator {
+		return new ConfigEvaluator({
 			environmentVariables: {},
 			terraformCommand: 'render',
 			terraformCliArgs: ['render'],
@@ -149,6 +148,13 @@ describe('get_working_dir()', () => {
 			},
 			warn: message => warnings.push(message)
 		});
+	}
+
+	/** The unit's configuration as render gives it, under the flags of `run` that settings stand for. */
+	async function render(unit: string, settings: Partial<RunSettings> = {}, warnings: string[] = []) {
+		const unitDir = path.join(root, unit);
+		const unitPath = path.join(unitDir, 'terragrunt.hcl');
+		const evaluator = renderEvaluator(unitDir, settings, warnings);
 		const config = await evaluator.evaluateRenderedConfig(unitPath, await fs.readFile(unitPath, 'utf8'), unitDir);
 		expect(evaluator.unresolvedRenderFields()).to.deep.equal([]);
 		return config;
@@ -214,6 +220,20 @@ describe('get_working_dir()', () => {
 		const wd = expand('<root>/live/stub/.terragrunt-cache/<sha1:<root>/live/stub>/SmOTnLLi7nBLVP3fRvzip6y6xso/vpc', root);
 		expect(config.locals).to.deep.equal({ wd });
 		expect(config.terraform?.source).to.equal(`git::https://example.com/org/${wd}x.git//vpc`);
+	});
+
+	it('is unresolved when a field of the unit it reads is, and the render keeps that field unresolved once', async () => {
+		const unitDir = path.join(root, 'live/unresolved');
+		const unitPath = path.join(unitDir, 'terragrunt.hcl');
+		const evaluator = renderEvaluator(unitDir);
+		const config = await evaluator.evaluateRenderedConfig(unitPath, await fs.readFile(unitPath, 'utf8'), unitDir);
+		expect(config.locals?.wd).to.equal(undefined);
+		const unresolved = evaluator.unresolvedRenderFields();
+		expect(unresolved.map(issue => issue.field).sort()).to.deep.equal(['inputs.id', 'locals.wd']);
+		const [inputs] = unresolved.filter(issue => issue.field === 'inputs.id');
+		expect(unresolved.find(issue => issue.field === 'locals.wd')?.reason).to.equal(
+			`get_working_dir() reads ${unitPath}, where inputs.id in ${unitPath} is unresolved: ${inputs.reason}`
+		);
 	});
 
 	it('takes a plain GCS URL for a gcs:: one, with a warning, unless the legacy-gcs-public-prefix control is enabled', async () => {
