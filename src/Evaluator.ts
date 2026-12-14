@@ -2158,6 +2158,7 @@ export class ConfigEvaluator {
 			if (parts.length < 2) {
 				return makeObjectValue(await this.localsMap(result.scope));
 			}
+			if (!result.scope.locals.has(parts[1])) throw new ReferenceStepError(`Undefined local value "${parts[1]}"`, 3);
 			const value = await this.resolveLocal(result.scope, parts[1]);
 			return this.traverse(value, parts.slice(2), parts[1], 4);
 		}
@@ -2455,7 +2456,7 @@ export class ConfigEvaluator {
 					() => this.evalPartial(node.children?.[0], scope),
 					() => this.evalNode(node.children?.[1], scope)
 				]);
-				return this.indexValue(collection, computable(index));
+				return this.atIndex(node, scope, () => this.indexValue(collection, computable(index)));
 			}
 			case 'range_expression': {
 				const [start, end] = (await this.evalOperands([node.children?.[0], node.children?.[1]], scope)).map(computable);
@@ -2525,6 +2526,25 @@ export class ConfigEvaluator {
 			if (!range) throw new Error(error.message, { cause: error });
 			const start = { line: range.start.line, character: Math.max(0, range.start.character - 1) };
 			throw new LocatedEvaluationError(error.message, scope.filePath, { start, end: range.end }, { cause: error });
+		}
+	}
+
+	/**
+	 * Indexes a collection so that a fault is reported over the brackets, from `[` to `]`, as Terragrunt reports it.
+	 *
+	 * @param node the index expression.
+	 * @param scope the scope of the file it is written in.
+	 * @param index indexes the collection.
+	 * @returns the element.
+	 */
+	private atIndex(node: TNode, scope: Scope, index: () => RuntimeValue<ValueType>): RuntimeValue<ValueType> {
+		try {
+			return index();
+		} catch (error) {
+			const collection = node.children?.[0] ? nodeRange(node.children[0]) : undefined;
+			const whole = nodeRange(node);
+			if (!(error instanceof Error) || isDefect(error) || error instanceof UnresolvedRenderValueError || !collection || !whole) throw error;
+			throw new LocatedEvaluationError(error.message, scope.filePath, { start: collection.end, end: whole.end }, { cause: error });
 		}
 	}
 
