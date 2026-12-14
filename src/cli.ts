@@ -1356,19 +1356,29 @@ export async function stackGenerate(argv: string[]): Promise<number> {
 		console.warn(`No stack files found in ${workingDir} Nothing to generate.`);
 		return 0;
 	}
+	// The stack file is evaluated once, as Terragrunt evaluates it, and every unit and stack reads its attributes from that
+	// evaluation, so each local is evaluated once however many of them read it.
+	const written: Array<{block: any; name: string; offset: number}> = [];
 	for (const block of blocks) {
-		const attribute = (name: string): any => block.children?.find((child: any) => child.type === 'attribute' && child.value === name);
-		const evaluate = async (name: string): Promise<unknown> => {
-			const item = attribute(name);
-			if (!item) return undefined;
+		for (const name of ['source', 'path', 'no_dot_terragrunt_stack', 'values']) {
+			const item = block.children?.find((child: any) => child.type === 'attribute' && child.value === name);
+			if (!item) continue;
 			const value = item.children?.find((child: any) => child.type !== 'attribute_identifier');
 			if (!value?.location?.start || value.location.start.offset === undefined) throw new Error(`${name} in ${block.value} is missing a value`);
-			const result = await evaluator.evaluateAtPosition(stackPath, content, workingDir, offsetPosition(content, value.location.start.offset));
+			written.push({block, name, offset: value.location.start.offset});
+		}
+	}
+	const evaluated = await evaluator.evaluateAtPositions(stackPath, content, workingDir, written.map(entry => offsetPosition(content, entry.offset)));
+	for (const block of blocks) {
+		const evaluate = (name: string): unknown => {
+			const index = written.findIndex(entry => entry.block === block && entry.name === name);
+			if (index === -1) return undefined;
+			const result = evaluated[index];
 			if (!result) throw new Error(`Unable to evaluate ${name} in ${stackPath}`);
 			return runtimeValueToPlain(result);
 		};
-		const source = await evaluate('source');
-		const generatedPath = await evaluate('path');
+		const source = evaluate('source');
+		const generatedPath = evaluate('path');
 		if (typeof source !== 'string' || typeof generatedPath !== 'string' || source === '' || generatedPath === '') throw new Error(`${block.value} requires non-empty source and path attributes`);
 		const root = await fs.realpath(workingDir);
 		const acquired = await acquireModuleSource(source, root);
@@ -1377,7 +1387,7 @@ export async function stackGenerate(argv: string[]): Promise<number> {
 			await acquired.cleanup();
 			throw new Error(`Stack source must be inside the working directory: ${source}`);
 		}
-		const noDot = Boolean(await evaluate('no_dot_terragrunt_stack'));
+		const noDot = Boolean(evaluate('no_dot_terragrunt_stack'));
 		const targetDir = path.resolve(root, noDot ? generatedPath : path.join('.terragrunt-stack', generatedPath));
 		try {
 			const realSource = acquired.root;
@@ -1387,7 +1397,7 @@ export async function stackGenerate(argv: string[]): Promise<number> {
 			await fs.access(realSource);
 			await fs.rm(targetDir, {recursive: true, force: true});
 			await copyDirectory(realSource, targetDir);
-			const values = await evaluate('values');
+			const values = evaluate('values');
 			if (values !== undefined) {
 				if (!isRecord(values)) throw new Error(`${block.value} values must evaluate to an object`);
 				const entries = Object.entries(values as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));

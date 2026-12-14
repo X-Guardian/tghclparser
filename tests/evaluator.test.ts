@@ -1911,6 +1911,34 @@ describe('semantic configuration evaluation', () => {
 			}
 		});
 
+		it('gives a local holding a value computed from it no span and no hovered value, and the values beside it theirs', async () => {
+			const fs = await import('node:fs/promises');
+			const root = await sopsWorkspace();
+			try {
+				const unitPath = path.join(root, 'terragrunt.hcl');
+				const unit = [
+					'locals {',
+					`  secrets = ${secrets}`,
+					'  rules   = { private = ["open", "token ${local.secrets.token}"], public = upper("open") }',
+					'}',
+					'inputs = { public = local.rules.public }',
+					''
+				].join('\n');
+				await fs.writeFile(unitPath, unit);
+				const spans = await withoutSopsKey(() => encryptedReader().evaluatedSpans(unitPath, unit, root));
+				const texts = spans.map(span => unit.slice(span.start, span.end));
+				assert.ok(!texts.includes('rules'), texts.join(' | '));
+				assert.ok(!texts.some(text => text.startsWith('{ private')), texts.join(' | '));
+				const beside = spans.find(span => unit.slice(span.start, span.end) === 'upper("open")');
+				assert.equal(beside && plainValue(beside.value), 'OPEN');
+				// On the name `rules`, which is the local's own expression's value.
+				const hovered = await withoutSopsKey(() => encryptedReader().evaluateAtPosition(unitPath, unit, root, { line: 2, character: 3 }));
+				assert.equal(hovered, undefined);
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		});
+
 		it('renders no generate block or remote_state that would write it to a file', async () => {
 			const fs = await import('node:fs/promises');
 			const root = await sopsWorkspace();

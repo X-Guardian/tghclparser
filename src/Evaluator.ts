@@ -850,6 +850,20 @@ export class ConfigEvaluator {
 		workDir: string,
 		position: { line: number; character: number }
 	): Promise<RuntimeValue<ValueType> | undefined> {
+		const [value] = await this.evaluateAtPositions(configPath, content, workDir, [position]);
+		return value;
+	}
+
+	/**
+	 * The values at several zero-based positions of a file, each as {@link evaluateAtPosition} gives it, from a single
+	 * evaluation of the file: each local is evaluated once however many of the values read it.
+	 */
+	async evaluateAtPositions(
+		configPath: string,
+		content: string,
+		workDir: string,
+		positions: ReadonlyArray<{ line: number; character: number }>
+	): Promise<Array<RuntimeValue<ValueType> | undefined>> {
 		this.assertTrusted('Semantic evaluation');
 		const workspaceRoot = await this.resolveWorkspaceRoot(workDir);
 		// A failure elsewhere in the file must not answer for the one expression being hovered; `inputs` is evaluated eagerly
@@ -859,10 +873,30 @@ export class ConfigEvaluator {
 			result = await this.evaluateFile(configPath, content, workspaceRoot);
 		} catch {
 			const partial = await this.scopeWithoutInputs(configPath, content, workspaceRoot);
-			if (!partial) return undefined;
+			if (!partial) return positions.map(() => undefined);
 			result = partial;
 		}
 		const lines = content.split('\n');
+		const bound = localsByExpression(result.scope);
+		const values: Array<RuntimeValue<ValueType> | undefined> = [];
+		for (const position of positions) values.push(await this.valueAtPosition(result.scope, lines, position, bound));
+		return values;
+	}
+
+	/**
+	 * The value of the narrowest expression at a position of a file that can be evaluated in its scope.
+	 *
+	 * @param scope the file's scope, from its evaluation.
+	 * @param lines the file's lines.
+	 * @param position the zero-based position.
+	 * @param bound the local each of the file's local expressions is bound to, from {@link localsByExpression}.
+	 */
+	private async valueAtPosition(
+		scope: Scope,
+		lines: string[],
+		position: { line: number; character: number },
+		bound: Map<TNode, string>
+	): Promise<RuntimeValue<ValueType> | undefined> {
 		if (position.line < 0 || position.line >= lines.length || position.character < 0) return undefined;
 		const offset = lines.slice(0, position.line).reduce((total, line) => total + line.length + 1, 0) + position.character;
 		const candidates: TNode[] = [];
@@ -888,16 +922,31 @@ export class ConfigEvaluator {
 			}
 			for (const child of node.children ?? []) visit(child);
 		};
-		visit(result.scope.ast);
+		visit(scope.ast);
 		candidates.sort((left, right) => this.nodeWidth(left) - this.nodeWidth(right));
 		for (const candidate of candidates) {
 			try {
-				return await this.evalNode(candidate, result.scope);
+				return await this.valueInScope(candidate, scope, bound);
 			} catch {
 				continue;
 			}
 		}
 		return undefined;
+	}
+
+	/**
+	 * A node's value in its file's scope, as {@link evalNode} gives it. The expression a local is bound to is read through
+	 * the local, so that it is evaluated at most once in an evaluation of the file, as Terragrunt evaluates each local once.
+	 *
+	 * @param node the node.
+	 * @param scope the file's scope.
+	 * @param bound the local each of the file's local expressions is bound to, from {@link localsByExpression}.
+	 * @returns its value, holding no placeholder for a value that cannot be known yet.
+	 * @throws why such a value cannot be known, when the value is or holds one.
+	 */
+	private async valueInScope(node: TNode, scope: Scope, bound: Map<TNode, string>): Promise<RuntimeValue<ValueType>> {
+		const local = bound.get(node);
+		return local === undefined ? this.evalNode(node, scope) : wholeValue(await this.resolveLocal(scope, local));
 	}
 
 	/**
@@ -923,12 +972,13 @@ export class ConfigEvaluator {
 			result = partial;
 		}
 		const spans = new Map<string, EvaluatedSpan>();
+		const bound = localsByExpression(result.scope);
 		const add = async (span: NonNullable<TNode['location']>, kind: EvaluatedSpan['kind'], node: TNode): Promise<void> => {
 			const key = `${span.start.offset}:${span.end.offset}`;
 			if (spans.has(key)) return;
 			let value: RuntimeValue<ValueType>;
 			try {
-				value = await this.evalNode(node, result.scope);
+				value = await this.valueInScope(node, result.scope, bound);
 			} catch {
 				return;
 			}
@@ -3163,6 +3213,11 @@ function configurationScopes(scope: Scope): Scope[] {
 		...[...scope.includes.values()].flatMap(include => configurationScopes(include.result.scope)),
 		...(scope.autoinclude ? configurationScopes(scope.autoinclude.scope) : [])
 	];
+}
+
+/** The name of the local each of a file's local expressions is bound to, by the expression's node. */
+function localsByExpression(scope: Scope): Map<TNode, string> {
+	return new Map([...scope.locals].map(([name, node]) => [node, name]));
 }
 
 function isObjectValue(value: RuntimeValue<ValueType>): boolean {
