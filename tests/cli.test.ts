@@ -8,6 +8,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {discoverConfigs} from '../src/cli';
 import {parseArgs} from '../src/cli';
 import {stackGenerate} from '../src/cli';
+import {inOrder, mapLimited} from '../src/cli';
 import {spawn, spawnSync} from 'node:child_process';
 import {createServer} from 'node:http';
 
@@ -1600,5 +1601,83 @@ describe('CLI dependency graph', function () {
 		);
 
 		await fs.rm(root, {recursive: true, force: true});
+	});
+});
+
+describe('mapLimited', function () {
+	it('runs no more than the limit at once and keeps the order of the items', async () => {
+		let running = 0;
+		let most = 0;
+		const items = Array.from({length: 20}, (_, index) => index);
+		const results = await mapLimited(items, 3, async item => {
+			running++;
+			most = Math.max(most, running);
+			await new Promise(resolve => setTimeout(resolve, (item * 7) % 5));
+			running--;
+			return item * 2;
+		});
+		expect(most).to.equal(3);
+		expect(results).to.deep.equal(items.map(item => item * 2));
+	});
+
+	it('returns nothing for no items', async () => {
+		expect(await mapLimited([], 4, async item => item)).to.deep.equal([]);
+	});
+
+	it('hands each result over as soon as it is ready', async () => {
+		const seen: Array<[number, number]> = [];
+		await mapLimited([30, 0, 10], 3, async delay => {
+			await new Promise(resolve => setTimeout(resolve, delay));
+			return delay;
+		}, (result, index) => seen.push([result, index]));
+		expect(seen).to.deep.equal([[0, 1], [10, 2], [30, 0]]);
+	});
+});
+
+describe('CLI hcl validate output order', function () {
+	this.timeout(20000);
+
+	it('validates every file it can read, then reports each one it cannot, in text and in JSON', async function () {
+		if (process.getuid?.() === 0) this.skip();
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-order-'));
+		for (const unit of ['a', 'b', 'c', 'd']) {
+			await fs.mkdir(path.join(root, unit));
+			await fs.writeFile(path.join(root, unit, 'terragrunt.hcl'), `inputs = {\n  name = local.${unit}\n}\n`);
+		}
+		const unreadable = ['b', 'd'].map(unit => path.join(root, unit, 'terragrunt.hcl'));
+		for (const file of unreadable) await fs.chmod(file, 0o000);
+
+		const cli = path.resolve('dist/cli.cjs');
+		const text = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--working-dir', root], {encoding: 'utf8'});
+		const json = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', root], {encoding: 'utf8'});
+		for (const file of unreadable) await fs.chmod(file, 0o644);
+		await fs.rm(root, {recursive: true, force: true});
+
+		const readErrors = unreadable.map(file => `EACCES: permission denied, open '${file}'`);
+		expect(text.status, text.stderr).to.equal(1);
+		expect(text.stderr.trim().split('\n')).to.deep.equal([
+			`${path.join(root, 'a', 'terragrunt.hcl')}: HCL validation error: Undefined local value "a"`,
+			`${path.join(root, 'c', 'terragrunt.hcl')}: HCL validation error: Undefined local value "c"`,
+			...readErrors
+		]);
+
+		expect(json.status, json.stderr).to.equal(1);
+		expect(JSON.parse(json.stdout).map((item: {range: {filename: string}}) => item.range.filename)).to.deep.equal(
+			['a', 'c'].map(unit => path.join(root, unit, 'terragrunt.hcl'))
+		);
+		expect(json.stderr.trim().split('\n')).to.deep.equal(readErrors);
+	});
+});
+
+describe('inOrder', function () {
+	it('emits each result once every result before it has been emitted', () => {
+		const emitted: string[] = [];
+		const add = inOrder<string>(result => emitted.push(result));
+		add('c', 2);
+		expect(emitted).to.deep.equal([]);
+		add('a', 0);
+		expect(emitted).to.deep.equal(['a']);
+		add('b', 1);
+		expect(emitted).to.deep.equal(['a', 'b', 'c']);
 	});
 });
