@@ -2003,6 +2003,39 @@ describe('CLI configuration discovery', function () {
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
+	it('reports the faults of an included file and of the unit together, and an index of an index over its own brackets', async () => {
+		const cli = path.resolve('dist/cli.cjs');
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-located-')));
+		await fs.mkdir(path.join(root, '.git'));
+		const parent = path.join(root, 'parent.hcl');
+		await fs.writeFile(parent, 'inputs = {\n  a = local.nope\n}\n');
+		const unitDir = path.join(root, 'live', 'app');
+		await fs.mkdir(unitDir, {recursive: true});
+		const unit = path.join(unitDir, 'terragrunt.hcl');
+		await fs.writeFile(unit, [
+			'include "root" {',
+			'  path = find_in_parent_folders("parent.hcl")',
+			'}',
+			'locals {',
+			'  grid = [["a"]]',
+			'}',
+			'inputs = {',
+			'  b      = local.missing',
+			'  nested = local.grid[0][4]',
+			'}',
+			''
+		].join('\n'));
+
+		const json = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', root], {cwd: root, encoding: 'utf8'});
+		expect(json.status).to.equal(1, json.stderr);
+		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
+			[parent, '2:12', '2:17', 'Undefined local value "nope"'],
+			[unit, '8:17', '8:25', 'Undefined local value "missing"'],
+			[unit, '9:25', '9:28', 'The given key does not identify an element in this collection value: the given index is greater than or equal to the length of the collection.']
+		]);
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
 	it('reports a fault written beside a dependency output when validating', async () => {
 		const cli = path.resolve('dist/cli.cjs');
 		const body = dependencyBlock([]);

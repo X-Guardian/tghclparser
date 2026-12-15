@@ -196,6 +196,28 @@ function nodeRange(node: TNode): Range | undefined {
 }
 
 /**
+ * The brackets around an index, from the `[` before it to the `]` after it, as Terragrunt places a fault in indexing.
+ *
+ * @param content the file the index is written in.
+ * @param key where the index's expression is, zero-based.
+ * @returns the brackets' range, or undefined when the index has no bracket on either side.
+ */
+function bracketsAround(content: string, key: Range): Range | undefined {
+	const lineStarts = [0];
+	for (let index = content.indexOf('\n'); index !== -1; index = content.indexOf('\n', index + 1)) lineStarts.push(index + 1);
+	const offsetOf = (position: Range['start']) => (lineStarts[position.line] ?? content.length) + position.character;
+	const positionOf = (offset: number) => {
+		let line = lineStarts.length - 1;
+		while (lineStarts[line] > offset) line--;
+		return { line, character: offset - lineStarts[line] };
+	};
+	const open = content.lastIndexOf('[', offsetOf(key.start) - 1);
+	const close = content.indexOf(']', offsetOf(key.end));
+	if (open === -1 || close === -1) return undefined;
+	return { start: positionOf(open), end: positionOf(close + 1) };
+}
+
+/**
  * The steps of a reference, its root first, each with the node naming it where the parser gives that step its own
  * place in the file.
  *
@@ -1418,13 +1440,47 @@ export class ConfigEvaluator {
 			if (valueNode) scope.rootAttrs.set(String(assignment.value), valueNode);
 		}
 
+		// Every fault found, so all of them are reported where they are written before the first is fixed. One read by
+		// several expressions is one fault.
+		const faults = new Map<string, LocatedEvaluationError>();
+		const recordFault = (error: LocatedEvaluationError) => {
+			for (const fault of [error, ...error.further]) {
+				const where = `${fault.filePath}:${fault.range.start.line}:${fault.range.start.character}:${fault.message}`;
+				if (!faults.has(where)) faults.set(where, fault);
+			}
+		};
+		/** Throws the first fault, with the rest in `further`, when there is one. */
+		const throwFaults = () => {
+			if (faults.size === 0) return;
+			const [first, ...rest] = faults.values();
+			first.further.splice(0, first.further.length, ...rest);
+			throw first;
+		};
+		/**
+		 * Evaluates an included configuration. Its faults are recorded beside the unit's own, and it is then read without
+		 * its inputs, so its locals stay readable.
+		 *
+		 * @param includedPath the included file.
+		 * @param includedContent its content.
+		 * @returns its evaluation.
+		 */
+		const evaluateIncluded = async (includedPath: string, includedContent: string): Promise<FileResult> => {
+			try {
+				return await this.evaluateFile(includedPath, includedContent, workDir, scope.unitDir ?? dir);
+			} catch (error) {
+				if (!(error instanceof LocatedEvaluationError)) throw error;
+				recordFault(error);
+				return this.evaluateFile(includedPath, includedContent, workDir, scope.unitDir ?? dir, true);
+			}
+		};
+
 		for (const block of blocks) {
 			if (block.value !== 'include') continue;
 			const { name, includePath, expose, mergeStrategy } = await this.readIncludeBlock(block, scope);
 			this.assertTrusted('Included configuration evaluation');
 			await this.assertPathAllowed(includePath, scope.workspaceRoot);
 			const includeContent = await fs.readFile(includePath, 'utf8');
-			const includeResult = await this.evaluateFile(includePath, includeContent, workDir, scope.unitDir ?? dir);
+			const includeResult = await evaluateIncluded(includePath, includeContent);
 			if (blocks.some(block => block.value === 'remote_state') && includeResult.scope.blocks.some(block => block.value === 'remote_state')) {
 				throw new Error(`remote_state is defined in both ${filePath} and included configuration ${includePath}`);
 			}
@@ -1437,27 +1493,13 @@ export class ConfigEvaluator {
 				this.assertTrusted('Autoinclude evaluation');
 				await this.assertPathAllowed(autoPath, scope.workspaceRoot);
 				const autoContent = await fs.readFile(autoPath, 'utf8');
-				scope.autoinclude = await this.evaluateFile(autoPath, autoContent, workDir, scope.unitDir ?? dir);
+				scope.autoinclude = await evaluateIncluded(autoPath, autoContent);
 			}
 		}
 
 		const inputsAssignment = assignments.find(assignment => String(assignment.value) === 'inputs');
 		let ownInputs: Map<string, RuntimeValue<ValueType>> | null = null;
 		const unresolvedInputs = new Map<string, {file: string; reason: string}>();
-		// Every fault found, so all of them are reported where they are written before the first is fixed. One read by
-		// several expressions is one fault.
-		const faults = new Map<string, LocatedEvaluationError>();
-		const recordFault = (error: LocatedEvaluationError) => {
-			const where = `${error.filePath}:${error.range.start.line}:${error.range.start.character}:${error.message}`;
-			if (!faults.has(where)) faults.set(where, error);
-		};
-		/** Throws the first fault, with the rest in `further`, when there is one. */
-		const throwFaults = () => {
-			if (faults.size === 0) return;
-			const [first, ...rest] = faults.values();
-			first.further.push(...rest);
-			throw first;
-		};
 		if (!skipInputs && unit.scope === scope) {
 			// Terragrunt evaluates every local of a unit and of the configurations it includes, whether anything reads it
 			// or not, and fails on a broken one. They are evaluated only once every include is read, as a local may read
@@ -2541,10 +2583,10 @@ export class ConfigEvaluator {
 		try {
 			return index();
 		} catch (error) {
-			const collection = node.children?.[0] ? nodeRange(node.children[0]) : undefined;
-			const whole = nodeRange(node);
-			if (!(error instanceof Error) || isDefect(error) || error instanceof UnresolvedRenderValueError || !collection || !whole) throw error;
-			throw new LocatedEvaluationError(error.message, scope.filePath, { start: collection.end, end: whole.end }, { cause: error });
+			const key = node.children?.[1] ? nodeRange(node.children[1]) : undefined;
+			const brackets = key ? bracketsAround(scope.content, key) : undefined;
+			if (!(error instanceof Error) || isDefect(error) || error instanceof UnresolvedRenderValueError || !brackets) throw error;
+			throw new LocatedEvaluationError(error.message, scope.filePath, brackets, { cause: error });
 		}
 	}
 
