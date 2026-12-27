@@ -4,24 +4,41 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { CtyNumber, NUMBER_OUT_OF_RANGE } from './cty-number';
-import { arithmetic, comparison, negation, sequencePosition } from './cty-operations';
+import {
+	arithmetic,
+	attributeType,
+	attributeValue,
+	comparison,
+	type ConditionalBranch,
+	conditionalResult,
+	conditionValue,
+	convertToBool,
+	forCondition,
+	forElements,
+	forKey,
+	indexValue,
+	jsonObjectKey,
+	negation,
+	objectKey,
+	operandBool,
+	splatResult,
+	templatePart
+} from './cty-operations';
+import { ctyDynamic } from './cty-types';
 import { FunctionOperation, invokeFunctionOperation, readArgs, FUNCTION_CONTEXT_KEY } from './function-ops';
+import { type FunctionSignature, markResult, prepareArguments } from './function-signature';
 import type { InlineFunctionDefinition } from './inline-functions';
 import { checkTypeConstraint, readInlineFunction, readTypeConstraint, synthesizeDefinition } from './inline-functions';
 import { parseHclSyntax } from './syntax';
 import { Schema } from './Schema';
 import { encryptedSopsDocument } from './sops';
 import { goRepoRoot, RepoRootError } from './functions/git_repo_root';
-import type { FunctionArity, FunctionContext, FunctionDefinition, RuntimeValue, ValueType } from './model';
+import type { BuiltinFunctionDefinition, FunctionContext, FunctionDefinition, RuntimeValue, ValueType } from './model';
 import {
-	coerceToString,
 	compareStrings,
-	conditionValue,
-	convertToBool,
 	type LogicalOperand,
 	logicalOperation,
 	NULL_OPERAND,
-	operandBool,
 	convertToRuntimeValue,
 	makeArrayValue,
 	makeBooleanValue,
@@ -31,9 +48,34 @@ import {
 	makeSensitiveValue,
 	makeStringValue,
 	runtimeToJavaScript,
-	templatePart,
 	unwrapSensitive
 } from './functions/utils';
+import { checkDependencyDirs, decodeConfigFile, decodeDependencies, dependencyAddress, DependencyDirNotFoundError, mergeDeep, mergeShallow, samePlain, terragruntConfigValue, throughJson, UNRESOLVED } from './terragrunt-config';
+import type { ConfigBlock, ConfigBody, Plain, TerragruntConfig } from './terragrunt-config';
+import { rewriteLegacyGcsPublicSource, terraformSourceURL, terraformSourceWorkingDir } from './tf-source';
+import {
+	conflictingMetaArgumentsMessage,
+	countElements,
+	dependencyLabelCollisionMessage,
+	DUPLICATE_DEPENDENCY_WARNING,
+	duplicateDependencyConfigPathMessage,
+	duplicateDependencyMessage,
+	duplicateExpansionBlockMessage,
+	EXPANSION_BLOCK,
+	forEachElements,
+	hclRange,
+	type InstanceKey,
+	instanceAddress,
+	instanceKeyText,
+	type MetaArgument,
+	misspelledExpansionBlock,
+	misspelledExpansionBlockMessage,
+	missingMetaArgumentMessage,
+	nameSuggestion
+} from './expansion';
+import { isJsonConfig } from './hcl-json';
+import { scanHclTokens } from './hcl-scanner';
+import { assertHclSyntax } from './hcl-syntax';
 import { isDefect } from './unresolved';
 import { isWrittenOut } from './writtenOut';
 import type { Range } from 'vscode-languageserver';
@@ -44,10 +86,30 @@ interface TNode {
 	children?: TNode[];
 	/** Set on inline_param nodes to mark a `...rest` parameter. */
 	variadic?: boolean;
+	/** Set on an expanded block of a JSON configuration: the block in HCL's own syntax, as Terragrunt quotes it. */
+	hclText?: string;
+	/** Set on an object of a JSON configuration, where a key given twice is an error. */
+	uniqueKeys?: boolean;
 	location?: {
 		start: { offset: number; line: number; column: number };
 		end: { offset: number; line: number; column: number };
 	};
+}
+
+/** What Terragrunt's `run` flags, which `render` takes as well, tell a configuration's evaluation. */
+export interface RunSettings {
+	/** `--source`: what get_terragrunt_source_cli_flag() answers; empty when it is not given. */
+	source: string;
+	/** `--source-map`: each source URL to replace, with its replacement. */
+	sourceMap: Map<string, string>;
+	/** `--download-dir`, absolute: where a unit's source is downloaded. */
+	downloadDir: string;
+	/** Whether the `legacy-gcs-public-prefix` strict control is enabled, which keeps a plain GCS URL source as written. */
+	legacyGcsPublicPrefix: boolean;
+	/** `--feature`: the feature flags set, by name, each value as written. */
+	featureFlags: Map<string, string>;
+	/** `--auth-provider-cmd`: the command that supplies credentials; undefined when it is not given. */
+	authProviderCmd?: string;
 }
 
 export interface ConfigEvaluatorOptions {
@@ -55,6 +117,15 @@ export interface ConfigEvaluatorOptions {
 	terraformCommand?: string;
 	terraformCliArgs?: string[];
 	experiments?: string[];
+	/** What the flags of `run` ask for; undefined where nothing reads them, as in an editor. */
+	runSettings?: RunSettings;
+	/**
+	 * The strict controls enabled, by name, each turning what Terragrunt only warns about into an error: two
+	 * `dependency` blocks claiming one address or one `config_path` under `duplicate-dependency-labels`.
+	 */
+	strictControls?: readonly string[];
+	/** Told each warning Terragrunt gives while it evaluates, once each; undefined where no warning is shown. */
+	warn?: (message: string) => void;
 	workspaceTrusted?: boolean;
 	/**
 	 * Directories outside the workspace root a configuration may still read.
@@ -100,16 +171,25 @@ export interface ConfigEvaluatorOptions {
  * into the unit, and its attributes evaluated in the scope of the file that declares each of them.
  */
 export interface DependencyRequest {
-	/** The block's label, which `dependency.<name>` reads. */
+	/**
+	 * The dependency's address, which messages name it by: the block's label, which `dependency.<name>` reads, and for
+	 * one element of an expanded block its key, as `name[key]`.
+	 */
 	name: string;
 	/** Absolute path of the unit the dependency belongs to. */
 	unitPath: string;
 	/** Absolute path of the file whose block decided the dependency, as messages name it. */
 	declaredIn: string;
-	/** Absolute path of the configuration `config_path` names, resolved against the unit's directory. */
-	targetConfigPath: string;
-	/** Absolute path of the directory the target configuration is in, where its outputs are read. */
-	targetDir: string;
+	/**
+	 * Where its outputs are read: the configuration `config_path` names, resolved against the unit's directory, and
+	 * the directory it is in. Absent for a dependency whose outputs are not read, one disabled or skipping its outputs,
+	 * whose `config_path` need not exist.
+	 */
+	target?: { configPath: string; dir: string };
+	/** The block's `enabled`: a disabled dependency reads nothing and gives its mocks. */
+	enabled: boolean;
+	/** The block's `skip_outputs`: its outputs are never read, and it gives its mocks where the command may see them. */
+	skipOutputs: boolean;
 	/** The evaluated `mock_outputs`, merged across included blocks; absent when none is declared. */
 	mockOutputs?: RuntimeValue<ValueType>;
 	/** The evaluated `mock_outputs_allowed_terraform_commands`, merged across included blocks; absent when none is declared. */
@@ -118,6 +198,20 @@ export interface DependencyRequest {
 
 /** A value a render cannot resolve: the field that reads it is omitted and reported rather than failing the render. */
 export class UnresolvedRenderValueError extends Error {}
+
+/** A fault in one step of a reference, such as an attribute its value does not have, reported where that step is. */
+class ReferenceStepError extends Error {
+	/**
+	 * Creates the error.
+	 *
+	 * @param message what went wrong.
+	 * @param step the index of the step at fault among the reference's parts, its root being 0.
+	 */
+	constructor(message: string, public readonly step: number) {
+		super(message);
+		this.name = 'ReferenceStepError';
+	}
+}
 
 /**
  * A fault in one expression of a configuration, so it can be reported where that expression is written: a local
@@ -156,6 +250,69 @@ function nodeRange(node: TNode): Range | undefined {
 		start: { line: node.location.start.line - 1, character: node.location.start.column - 1 },
 		end: { line: node.location.end.line - 1, character: node.location.end.column - 1 }
 	};
+}
+
+/**
+ * The brackets around an index, from the `[` before it to the `]` after it, as Terragrunt places a fault in indexing.
+ *
+ * @param content the file the index is written in.
+ * @param key where the index's expression is, zero-based.
+ * @returns the brackets' range, or undefined when the index has no bracket on either side.
+ */
+function bracketsAround(content: string, key: Range): Range | undefined {
+	const lineStarts = [0];
+	for (let index = content.indexOf('\n'); index !== -1; index = content.indexOf('\n', index + 1)) lineStarts.push(index + 1);
+	const offsetOf = (position: Range['start']) => (lineStarts[position.line] ?? content.length) + position.character;
+	const positionOf = (offset: number) => {
+		let line = lineStarts.length - 1;
+		while (lineStarts[line] > offset) line--;
+		return { line, character: offset - lineStarts[line] };
+	};
+	const open = content.lastIndexOf('[', offsetOf(key.start) - 1);
+	const close = content.indexOf(']', offsetOf(key.end));
+	if (open === -1 || close === -1) return undefined;
+	return { start: positionOf(open), end: positionOf(close + 1) };
+}
+
+/**
+ * The steps of a reference, its root first, each with the node naming it where the parser gives that step its own
+ * place in the file.
+ *
+ * @param node the reference.
+ * @returns the steps.
+ */
+function referenceSteps(node: TNode): { name: string; node?: TNode }[] {
+	const named = (child: TNode): TNode | undefined => child.children?.find(grandchild => grandchild.type === 'reference_identifier');
+	const chainSteps = (chain: TNode | undefined) =>
+		(chain?.children ?? []).map(segment => ({ name: String(segment.value ?? ''), node: segment }));
+	if (node.type === 'dependency_reference') {
+		const dependencyName = node.children?.find(child => child.type === 'dependency_name');
+		return [
+			{ name: 'dependency' },
+			{ name: String(dependencyName?.value ?? ''), node: dependencyName && named(dependencyName) },
+			...chainSteps(node.children?.find(child => child.type === 'access_chain'))
+		];
+	}
+	const steps: { name: string; node?: TNode }[] = [];
+	let hasNamespace = false;
+	for (const child of node.children ?? []) {
+		if (child.type === 'namespace') {
+			steps.push({ name: String(child.value ?? '') });
+			hasNamespace = true;
+		}
+	}
+	if (!hasNamespace && node.value !== undefined && node.value !== null) steps.push({ name: String(node.value) });
+	for (const child of node.children ?? []) {
+		if (
+			child.type === 'dependency_name' || child.type === 'module_name' || child.type === 'terraform_attribute' ||
+			child.type === 'path_attribute' || child.type === 'provider'
+		) {
+			steps.push({ name: String(child.value ?? ''), node: named(child) });
+		} else if (child.type === 'access_chain') {
+			steps.push(...chainSteps(child));
+		}
+	}
+	return steps;
 }
 
 /** The variables a `locals` block can read, as Terragrunt names them. */
@@ -330,6 +487,8 @@ export interface ConfigEvaluationResult {
 	 * error has no place in the configuration, such as a file that cannot be read.
 	 */
 	problems?: EvaluationProblem[];
+	/** The error is a `dependencies` path that is not a directory, which `hcl validate` points at where it is written. */
+	missingDependencies?: DependencyDirNotFoundError;
 }
 
 interface IncludeRef {
@@ -410,12 +569,20 @@ interface DependencyAttribute {
 }
 
 /**
- * A `dependency` block after Terragrunt's include merge: `config_path` from the highest-priority block that sets
- * it, and the mock settings of every block deep-merged into it, lowest priority first.
+ * A `dependency` block, or one element of an expanded block, after Terragrunt's include merge: `config_path`,
+ * `enabled` and `skip_outputs` from the highest-priority block that sets each, and the mock settings of every block
+ * deep-merged into it, lowest priority first. An element's attributes are evaluated in a scope that reads its
+ * `each` or `count`.
  */
 interface DependencyDeclaration {
+	/** The block's label. */
+	name: string;
+	/** Which element of an expanded block it is; absent for a block that was not expanded. */
+	key?: InstanceKey;
 	declaredIn: string;
 	configPath?: DependencyAttribute;
+	enabled?: DependencyAttribute;
+	skipOutputs?: DependencyAttribute;
 	mockOutputs: DependencyAttribute[];
 	mockOutputsAllowedTerraformCommands: DependencyAttribute[];
 }
@@ -428,9 +595,13 @@ interface DependencyDeclaration {
 interface UnitContext {
 	unitPath: string;
 	unitDir: string;
+	/** Where the unit's source is downloaded, which get_working_dir() answers under. */
+	downloadDir: string;
+	/** The configuration first evaluated, which reads this one when it is read with read_terragrunt_config(). */
+	originalPath: string;
 	/** The unit's own scope, set as soon as the unit's file is parsed. */
 	scope?: Scope;
-	/** The unit's merged dependency blocks by name, built on the first dependency reference. */
+	/** The unit's merged dependency blocks by address, built on the first dependency reference. */
 	declarations?: Promise<Map<string, DependencyDeclaration>>;
 	/** Each dependency's resolution, so every reference to it shares one. */
 	resolved: Map<string, Promise<RuntimeValue<ValueType> | undefined>>;
@@ -438,6 +609,11 @@ interface UnitContext {
 	structuralScopes: Map<string, Scope>;
 	/** The run's Git repository roots by the directories walked to them, shared with the configurations it reads. */
 	repoRoots: Map<string, string>;
+}
+
+/** Where Terragrunt downloads a configuration's source when no download directory is given: beside it. */
+function defaultDownloadDir(configPath: string): string {
+	return path.join(path.dirname(configPath), '.terragrunt-cache');
 }
 
 type MergeStrategy = 'no_merge' | 'shallow' | 'deep';
@@ -554,6 +730,28 @@ function requiredValueNode(node: TNode, excludedType = 'attribute_identifier'): 
 	return value;
 }
 
+/**
+ * The values of every {@link EvaluationSlot} on an asynchronous chain. One storage serves every evaluator: Node before 24
+ * carries each AsyncLocalStorage that was ever entered into every promise made after, so a storage per evaluator made
+ * every evaluation slower by each evaluator made before it in the process.
+ */
+const evaluationSlots = new AsyncLocalStorage<ReadonlyMap<EvaluationSlot<unknown>, unknown>>();
+
+/** A value kept in asynchronous context, as an AsyncLocalStorage keeps it, in a storage shared by every evaluator. */
+class EvaluationSlot<T> {
+	/** The value the current asynchronous chain runs with, if it runs with one. */
+	getStore(): T | undefined {
+		return evaluationSlots.getStore()?.get(this) as T | undefined;
+	}
+
+	/** Runs `callback` with `value` as this slot's value, and every other slot's value as it is. */
+	run<R>(value: T, callback: () => R): R {
+		const values = new Map(evaluationSlots.getStore());
+		values.set(this, value);
+		return evaluationSlots.run(values, callback);
+	}
+}
+
 export class ConfigEvaluator {
 	private readonly schema = Schema.getInstance();
 	private readonly options: ConfigEvaluatorOptions;
@@ -561,6 +759,16 @@ export class ConfigEvaluator {
 
 	unresolvedRenderFields(): ReadonlyArray<{file: string; field: string; reason: string}> {
 		return [...new Map(this.renderUnresolved.map(issue => [JSON.stringify(issue), issue])).values()];
+	}
+
+	/**
+	 * Where the fields left unresolved on this asynchronous chain are recorded, when not in {@link renderUnresolved}:
+	 * a configuration parsed for get_working_dir() keeps its own.
+	 */
+	private readonly unresolvedSink = new EvaluationSlot<Array<{file: string; field: string; reason: string}>>();
+
+	private recordUnresolved(issue: {file: string; field: string; reason: string}): void {
+		(this.unresolvedSink.getStore() ?? this.renderUnresolved).push(issue);
 	}
 
 	private async renderField(
@@ -572,7 +780,7 @@ export class ConfigEvaluator {
 			return wholeValue(await evaluate());
 		} catch (error) {
 			if (!this.options.partialRender || !(error instanceof UnresolvedRenderValueError)) throw error;
-			this.renderUnresolved.push({file, field, reason: error.message});
+			this.recordUnresolved({file, field, reason: error.message});
 			return undefined;
 		}
 	}
@@ -583,7 +791,7 @@ export class ConfigEvaluator {
 	 * evaluations that run concurrently, and each is bounded by its own nesting,
 	 * not by the sum of everyone's.
 	 */
-	private readonly inlineCallDepth = new AsyncLocalStorage<number>();
+	private readonly inlineCallDepth = new EvaluationSlot<number>();
 	/**
 	 * The files being evaluated on this asynchronous evaluation chain, outermost first.
 	 *
@@ -593,7 +801,7 @@ export class ConfigEvaluator {
 	 * rather than per evaluator, so that two evaluations of the same file that
 	 * overlap are not taken for a file that includes itself.
 	 */
-	private readonly includeChain = new AsyncLocalStorage<readonly string[]>();
+	private readonly includeChain = new EvaluationSlot<readonly string[]>();
 	/**
 	 * Local-resolution ancestry for each asynchronous evaluation chain.
 	 *
@@ -601,14 +809,21 @@ export class ConfigEvaluator {
 	 * expressions awaiting the same local. Keeping ancestry in async context
 	 * preserves that distinction across every await.
 	 */
-	private readonly localResolutionPath = new AsyncLocalStorage<readonly LocalResolution[]>();
+	private readonly localResolutionPath = new EvaluationSlot<readonly LocalResolution[]>();
 	/** The unit the current evaluation serves; see {@link UnitContext}. */
-	private readonly unitContext = new AsyncLocalStorage<UnitContext>();
+	private readonly unitContext = new EvaluationSlot<UnitContext>();
 	/**
 	 * The dependency whose block is being evaluated on this asynchronous chain, so a block whose attributes read a
 	 * dependency is refused, as Terragrunt refuses it, instead of waiting on itself.
 	 */
-	private readonly dependencyResolutionPath = new AsyncLocalStorage<readonly string[]>();
+	private readonly dependencyResolutionPath = new EvaluationSlot<readonly string[]>();
+	/**
+	 * Set while get_working_dir() parses a unit's configuration for its source, where the function answers "", as
+	 * Terragrunt's stubbed get_working_dir does.
+	 */
+	private readonly workingDirStubbed = new EvaluationSlot<boolean>();
+	/** The warnings given, each given once. */
+	private readonly warned = new Set<string>();
 	/** `options.allowedPaths` after realpath, resolved on first use. */
 	private allowedPathsResolved: string[] | undefined;
 
@@ -705,6 +920,7 @@ export class ConfigEvaluator {
 			this.assertTrusted('Semantic evaluation');
 			const workspaceRoot = await this.resolveWorkspaceRoot(workDir);
 			const result = await this.evaluateFile(configPath, content, workspaceRoot);
+			await this.checkUnitDependencyDirs(result);
 			if (result.inputs === null) return { valid: true, inputs: null };
 			return { valid: true, inputs: makeObjectValue(result.inputs) };
 		} catch (error) {
@@ -713,6 +929,7 @@ export class ConfigEvaluator {
 				inputs: null,
 				error: error instanceof Error ? error.message : String(error),
 				...(error instanceof UnresolvedRenderValueError ? { unresolved: true } : {}),
+				...(error instanceof DependencyDirNotFoundError ? { missingDependencies: error } : {}),
 				...(error instanceof LocatedEvaluationError
 					? { problems: [error, ...error.further].map(fault => ({ message: fault.message, filePath: fault.filePath, range: fault.range })) }
 					: {})
@@ -838,8 +1055,15 @@ export class ConfigEvaluator {
 		return targets;
 	}
 
-	async evaluateRenderedConfig(configPath: string, content: string, workDir: string): Promise<RuntimeValue<ValueType>> {
-		return (await this.renderUnit(configPath, content, workDir)).config;
+	/**
+	 * A unit's configuration as Terragrunt holds it once decoded and merged with what it includes: what `render`
+	 * prints, and what `read_terragrunt_config()` reads.
+	 *
+	 * @param withOutputs whether to read the outputs of each dependency, which only what shows the configuration whole
+	 *   needs: they are read whether anything refers to them or not.
+	 */
+	async evaluateRenderedConfig(configPath: string, content: string, workDir: string, withOutputs = false): Promise<TerragruntConfig> {
+		return (await this.renderUnit(configPath, content, workDir, withOutputs)).config;
 	}
 
 	/**
@@ -849,14 +1073,34 @@ export class ConfigEvaluator {
 	 * @param configPath the configuration file.
 	 * @param content its content.
 	 * @param workDir the directory the workspace root is found from.
+	 * @param withOutputs whether to read the outputs of each dependency, as {@link evaluateRenderedConfig} takes it.
 	 * @returns the rendered configuration, and the merged input names neither the file nor its autoinclude sets.
 	 */
-	async renderUnit(configPath: string, content: string, workDir: string): Promise<{config: RuntimeValue<ValueType>; includedOnlyInputs: string[]}> {
+	async renderUnit(configPath: string, content: string, workDir: string, withOutputs = false): Promise<{config: TerragruntConfig; includedOnlyInputs: string[]}> {
 		this.assertTrusted('Rendered configuration evaluation');
 		const workspaceRoot = await this.resolveWorkspaceRoot(workDir);
 		this.renderUnresolved.length = 0;
 		const result = await this.evaluateFile(configPath, content, workspaceRoot);
-		return {config: await this.readConfigObject(result), includedOnlyInputs: [...result.includedOnlyInputs]};
+		return {config: await this.readTerragruntConfig(result, withOutputs), includedOnlyInputs: [...result.includedOnlyInputs]};
+	}
+
+	/**
+	 * The unit's own `catalog` block, which only `catalog` reads, each attribute as it evaluates; undefined when the
+	 * unit has none.
+	 */
+	async evaluateCatalogConfig(configPath: string, content: string, workDir: string): Promise<Record<string, Plain> | undefined> {
+		this.assertTrusted('Rendered configuration evaluation');
+		const workspaceRoot = await this.resolveWorkspaceRoot(workDir);
+		this.renderUnresolved.length = 0;
+		const result = await this.evaluateFile(configPath, content, workspaceRoot);
+		const catalog = this.configBody(result, result.scope).blocks.find(block => block.type === 'catalog');
+		if (!catalog) return undefined;
+		const values: Record<string, Plain> = {};
+		for (const [name, read] of catalog.body.attributes) {
+			const value = await read();
+			if (value !== UNRESOLVED) values[name] = value;
+		}
+		return values;
 	}
 
 	async evaluateAtPosition(
@@ -865,6 +1109,20 @@ export class ConfigEvaluator {
 		workDir: string,
 		position: { line: number; character: number }
 	): Promise<RuntimeValue<ValueType> | undefined> {
+		const [value] = await this.evaluateAtPositions(configPath, content, workDir, [position]);
+		return value;
+	}
+
+	/**
+	 * The values at several zero-based positions of a file, each as {@link evaluateAtPosition} gives it, from a single
+	 * evaluation of the file: each local is evaluated once however many of the values read it.
+	 */
+	async evaluateAtPositions(
+		configPath: string,
+		content: string,
+		workDir: string,
+		positions: ReadonlyArray<{ line: number; character: number }>
+	): Promise<Array<RuntimeValue<ValueType> | undefined>> {
 		this.assertTrusted('Semantic evaluation');
 		const workspaceRoot = await this.resolveWorkspaceRoot(workDir);
 		// A failure elsewhere in the file must not answer for the one expression being hovered; `inputs` is evaluated eagerly
@@ -874,10 +1132,30 @@ export class ConfigEvaluator {
 			result = await this.evaluateFile(configPath, content, workspaceRoot);
 		} catch {
 			const partial = await this.scopeWithoutInputs(configPath, content, workspaceRoot);
-			if (!partial) return undefined;
+			if (!partial) return positions.map(() => undefined);
 			result = partial;
 		}
 		const lines = content.split('\n');
+		const bound = localsByExpression(result.scope);
+		const values: Array<RuntimeValue<ValueType> | undefined> = [];
+		for (const position of positions) values.push(await this.valueAtPosition(result.scope, lines, position, bound));
+		return values;
+	}
+
+	/**
+	 * The value of the narrowest expression at a position of a file that can be evaluated in its scope.
+	 *
+	 * @param scope the file's scope, from its evaluation.
+	 * @param lines the file's lines.
+	 * @param position the zero-based position.
+	 * @param bound the local each of the file's local expressions is bound to, from {@link localsByExpression}.
+	 */
+	private async valueAtPosition(
+		scope: Scope,
+		lines: string[],
+		position: { line: number; character: number },
+		bound: Map<TNode, string>
+	): Promise<RuntimeValue<ValueType> | undefined> {
 		if (position.line < 0 || position.line >= lines.length || position.character < 0) return undefined;
 		const offset = lines.slice(0, position.line).reduce((total, line) => total + line.length + 1, 0) + position.character;
 		const candidates: TNode[] = [];
@@ -903,16 +1181,31 @@ export class ConfigEvaluator {
 			}
 			for (const child of node.children ?? []) visit(child);
 		};
-		visit(result.scope.ast);
+		visit(scope.ast);
 		candidates.sort((left, right) => this.nodeWidth(left) - this.nodeWidth(right));
 		for (const candidate of candidates) {
 			try {
-				return await this.evalNode(candidate, result.scope);
+				return await this.valueInScope(candidate, scope, bound);
 			} catch {
 				continue;
 			}
 		}
 		return undefined;
+	}
+
+	/**
+	 * A node's value in its file's scope, as {@link evalNode} gives it. The expression a local is bound to is read through
+	 * the local, so that it is evaluated at most once in an evaluation of the file, as Terragrunt evaluates each local once.
+	 *
+	 * @param node the node.
+	 * @param scope the file's scope.
+	 * @param bound the local each of the file's local expressions is bound to, from {@link localsByExpression}.
+	 * @returns its value, holding no placeholder for a value that cannot be known yet.
+	 * @throws why such a value cannot be known, when the value is or holds one.
+	 */
+	private async valueInScope(node: TNode, scope: Scope, bound: Map<TNode, string>): Promise<RuntimeValue<ValueType>> {
+		const local = bound.get(node);
+		return local === undefined ? this.evalNode(node, scope) : wholeValue(await this.resolveLocal(scope, local));
 	}
 
 	/**
@@ -938,12 +1231,13 @@ export class ConfigEvaluator {
 			result = partial;
 		}
 		const spans = new Map<string, EvaluatedSpan>();
+		const bound = localsByExpression(result.scope);
 		const add = async (span: NonNullable<TNode['location']>, kind: EvaluatedSpan['kind'], node: TNode): Promise<void> => {
 			const key = `${span.start.offset}:${span.end.offset}`;
 			if (spans.has(key)) return;
 			let value: RuntimeValue<ValueType>;
 			try {
-				value = await this.evalNode(node, result.scope);
+				value = await this.valueInScope(node, result.scope, bound);
 			} catch {
 				return;
 			}
@@ -990,11 +1284,10 @@ export class ConfigEvaluator {
 			const [collection, ...body] = children.slice(variables.length);
 			if (!collection) return;
 			await visit(collection);
-			let items: Array<[string, RuntimeValue<ValueType>]> = [];
-			let collectionValue: RuntimeValue<ValueType> | undefined;
+			let items: Array<[RuntimeValue<ValueType>, RuntimeValue<ValueType>]> = [];
 			try {
-				collectionValue = await this.evalNode(collection, scope);
-				if (!collectionValue.encrypted) items = iterateValue(collectionValue);
+				const collectionValue = await this.evalNode(collection, scope);
+				if (!collectionValue.encrypted) items = forElements(unwrapSensitive(collectionValue));
 			} catch {
 				items = [];
 			}
@@ -1004,9 +1297,7 @@ export class ConfigEvaluator {
 			// A body is visited once for each element, so a for expression inside it sees that element.
 			for (const [key, item] of items) {
 				const frame = new Map<string, RuntimeValue<ValueType>>();
-				if (variables.length === 2) {
-					frame.set(String(variables[0].value ?? ''), collectionValue?.type === 'array' ? makeNumberValue(CtyNumber.fromInt64(Number(key))) : makeStringValue(key));
-				}
+				if (variables.length === 2) frame.set(String(variables[0].value ?? ''), key);
 				frame.set(String(variables.at(-1)?.value ?? ''), item);
 				scope.comprehension.push(frame);
 				try {
@@ -1082,12 +1373,22 @@ export class ConfigEvaluator {
 		return { name, includePath, expose, mergeStrategy };
 	}
 
-	/** A fresh {@link UnitContext} for evaluating `filePath` as a unit. */
+	/**
+	 * A fresh {@link UnitContext} for evaluating `filePath` as a unit. A configuration read from another keeps the
+	 * reader's download directory, unless that is the reader's default, when it takes its own default, as Terragrunt's
+	 * WithConfigPath does.
+	 */
 	private newUnitContext(filePath: string, unitDir?: string): UnitContext {
 		const unitPath = path.resolve(filePath);
+		const reader = this.unitContext.getStore();
+		const downloadDir = reader === undefined
+			? this.options.runSettings?.downloadDir ?? defaultDownloadDir(unitPath)
+			: reader.downloadDir === defaultDownloadDir(reader.unitPath) ? defaultDownloadDir(unitPath) : reader.downloadDir;
 		return {
 			unitPath,
 			unitDir: unitDir ?? path.dirname(unitPath),
+			downloadDir,
+			originalPath: reader?.originalPath ?? unitPath,
 			resolved: new Map(),
 			structuralScopes: new Map(),
 			repoRoots: this.unitContext.getStore()?.repoRoots ?? new Map()
@@ -1217,13 +1518,50 @@ export class ConfigEvaluator {
 			if (valueNode) scope.rootAttrs.set(String(assignment.value), valueNode);
 		}
 
+		// Every fault found, so all of them are reported where they are written before the first is fixed. One read by
+		// several expressions is one fault.
+		const faults = new Map<string, LocatedEvaluationError>();
+		const recordFault = (error: LocatedEvaluationError) => {
+			for (const fault of [error, ...error.further]) {
+				const where = `${fault.filePath}:${fault.range.start.line}:${fault.range.start.character}:${fault.message}`;
+				if (!faults.has(where)) faults.set(where, fault);
+			}
+		};
+		/** Throws the first fault, with the rest in `further`, when there is one. */
+		const throwFaults = () => {
+			if (faults.size === 0) return;
+			const [first, ...rest] = faults.values();
+			first.further.splice(0, first.further.length, ...rest);
+			throw first;
+		};
+		/**
+		 * Evaluates an included configuration. Its faults are recorded beside the unit's own, and it is then read without
+		 * its inputs, so its locals stay readable.
+		 *
+		 * @param includedPath the included file.
+		 * @param includedContent its content.
+		 * @returns its evaluation.
+		 */
+		const evaluateIncluded = async (includedPath: string, includedContent: string): Promise<FileResult> => {
+			try {
+				return await this.evaluateFile(includedPath, includedContent, workDir, scope.unitDir ?? dir);
+			} catch (error) {
+				if (!(error instanceof LocatedEvaluationError)) throw error;
+				recordFault(error);
+				return this.evaluateFile(includedPath, includedContent, workDir, scope.unitDir ?? dir, true);
+			}
+		};
+
 		for (const block of blocks) {
 			if (block.value !== 'include') continue;
 			const { name, includePath, expose, mergeStrategy } = await this.readIncludeBlock(block, scope);
 			this.assertTrusted('Included configuration evaluation');
 			await this.assertPathAllowed(includePath, scope.workspaceRoot);
 			const includeContent = await fs.readFile(includePath, 'utf8');
-			const includeResult = await this.evaluateFile(includePath, includeContent, workDir, scope.unitDir ?? dir);
+			// Terragrunt looks for dependency blocks in a file it includes as native syntax, whatever its extension, so it
+			// refuses one written in JSON, unless the include is neither exposed nor merged and the file is never read.
+			if (isJsonConfig(includePath) && (expose || mergeStrategy !== 'no_merge')) assertHclSyntax(includeContent, includePath);
+			const includeResult = await evaluateIncluded(includePath, includeContent);
 			if (blocks.some(block => block.value === 'remote_state') && includeResult.scope.blocks.some(block => block.value === 'remote_state')) {
 				throw new Error(`remote_state is defined in both ${filePath} and included configuration ${includePath}`);
 			}
@@ -1236,27 +1574,13 @@ export class ConfigEvaluator {
 				this.assertTrusted('Autoinclude evaluation');
 				await this.assertPathAllowed(autoPath, scope.workspaceRoot);
 				const autoContent = await fs.readFile(autoPath, 'utf8');
-				scope.autoinclude = await this.evaluateFile(autoPath, autoContent, workDir, scope.unitDir ?? dir);
+				scope.autoinclude = await evaluateIncluded(autoPath, autoContent);
 			}
 		}
 
 		const inputsAssignment = assignments.find(assignment => String(assignment.value) === 'inputs');
 		let ownInputs: Map<string, RuntimeValue<ValueType>> | null = null;
 		const unresolvedInputs = new Map<string, {file: string; reason: string}>();
-		// Every fault found, so all of them are reported where they are written before the first is fixed. One read by
-		// several expressions is one fault.
-		const faults = new Map<string, LocatedEvaluationError>();
-		const recordFault = (error: LocatedEvaluationError) => {
-			const where = `${error.filePath}:${error.range.start.line}:${error.range.start.character}:${error.message}`;
-			if (!faults.has(where)) faults.set(where, error);
-		};
-		/** Throws the first fault, with the rest in `further`, when there is one. */
-		const throwFaults = () => {
-			if (faults.size === 0) return;
-			const [first, ...rest] = faults.values();
-			first.further.push(...rest);
-			throw first;
-		};
 		if (!skipInputs && unit.scope === scope) {
 			// Terragrunt evaluates every local of a unit and of the configurations it includes, whether anything reads it
 			// or not, and fails on a broken one. They are evaluated only once every include is read, as a local may read
@@ -1280,11 +1604,15 @@ export class ConfigEvaluator {
 				// Attribute by attribute, so a fault in one does not hide a fault in the next.
 				const entries = new Map<string, RuntimeValue<ValueType>>();
 				let unresolved: UnresolvedRenderValueError | undefined;
+				const written = new Map<string, TNode>();
+				const readKey = inputNode.uniqueKeys ? jsonObjectKey : objectKey;
 				for (const child of inputNode.children ?? []) {
 					const keyNode = child.children?.find(part => part.type === 'object_key');
-					const key = keyNode
-						? coerceToString(await this.evalNode(keyNode.children?.[0], scope))
+					const keyValue = keyNode ? computable(await this.evalNode(keyNode.children?.[0], scope)) : undefined;
+					const key = keyValue
+						? this.atNode(keyNode?.children?.[0], scope, () => readKey(keyValue))
 						: String(child.value);
+					if (inputNode.uniqueKeys) this.claimKey(written, key, child.children![0], scope);
 					const valueNode = child.children?.find(part => part.type !== 'attribute_identifier' && part.type !== 'object_key');
 					try {
 						entries.set(key, await this.evalNode(valueNode, scope));
@@ -1317,10 +1645,11 @@ export class ConfigEvaluator {
 					throw error;
 				}
 			}
-			if (value.type !== 'object' && value.type !== 'block') {
+			// Terragrunt reads null inputs as empty ones.
+			if (value.type !== 'object' && value.type !== 'block' && value.type !== 'null') {
 				throw new Error(`inputs in ${filePath} must evaluate to an object`);
 			}
-			ownInputs = new Map(value.value as Map<string, RuntimeValue<ValueType>>);
+			ownInputs = value.type === 'null' ? new Map() : new Map(value.value as Map<string, RuntimeValue<ValueType>>);
 		}
 		throwFaults();
 
@@ -1386,6 +1715,7 @@ export class ConfigEvaluator {
 			},
 			terraformCommand: this.options.terraformCommand,
 			terraformCliArgs: this.options.terraformCliArgs,
+			terragruntSource: this.options.runSettings?.source ?? '',
 			experiments: this.options.experiments,
 			workspaceTrusted: this.options.workspaceTrusted === true,
 			workspaceRoot: scope.workspaceRoot,
@@ -1409,6 +1739,7 @@ export class ConfigEvaluator {
 				named: new Map([...scope.includes].map(([name, include]) => [name, include.dir]))
 			},
 			repoRoots: this.unitContext.getStore()?.repoRoots,
+			unitWorkingDirectory: () => this.unitWorkingDirectory(scope),
 			readTerragruntConfig: async (relativePath: string) => {
 				this.assertTrusted('read_terragrunt_config');
 				const target = path.isAbsolute(relativePath)
@@ -1422,7 +1753,7 @@ export class ConfigEvaluator {
 					this.newUnitContext(target),
 					() => this.evaluateFile(target, fileContent, scope.workspaceRoot)
 				);
-				return this.readConfigObject(result, true);
+				return this.readConfigValue(result);
 			},
 			readTFVarsFile: async (relativePath: string) => {
 				this.assertTrusted('read_tfvars_file');
@@ -1466,15 +1797,45 @@ export class ConfigEvaluator {
 				}
 			},
 			evaluateFunction: async (name: string, args: RuntimeValue<ValueType>[]) => {
-					const definition = this.schema.getFunctionDefinition(name);
-					if (!definition) throw new Error(`Unknown function ${name}`);
-					checkArgumentCount(name, definition.arity, args.length);
-					if (!this.schema.getFunctionRegistry().hasFunction(name)) {
-					throw new Error(`Function ${name} has no evaluator`);
-				}
-					return this.schema.getFunctionRegistry().evaluateFunction(name, args, await this.makeContext(scope));
+				const definition = this.schema.getFunctionDefinition(name);
+				if (!definition) throw new Error(`Unknown function ${name}`);
+				checkArgumentCount(name, definition.signature, args.length);
+				return this.callBuiltin(name, definition, args, scope);
 			}
 		};
+	}
+
+	/**
+	 * What get_working_dir() answers in a scope, as Terragrunt v1.2.2 works it out: the configuration of the unit the
+	 * scope serves parsed again, get_working_dir() answering "" in it, for the source the unit downloads, and the
+	 * directory Terragrunt runs OpenTofu in for that source under the unit's download directory. An include answers for
+	 * the unit that includes it, and a configuration read with read_terragrunt_config() for itself.
+	 *
+	 * @throws UnresolvedRenderValueError when a field of that parse is unresolved, as Terragrunt fails the function when
+	 *   the parse fails.
+	 */
+	private async unitWorkingDirectory(scope: Scope): Promise<string> {
+		if (this.workingDirStubbed.getStore() === true) return '';
+		const unit = scope.unit;
+		const unitScope = unit?.scope;
+		if (unit === undefined || unitScope === undefined) throw new Error(`get_working_dir() in ${scope.filePath} is evaluated outside the evaluation of a unit`);
+		const unresolved: Array<{file: string; field: string; reason: string}> = [];
+		const config = await this.workingDirStubbed.run(true, () => this.unresolvedSink.run(unresolved, () => this.includeChain.run([], () =>
+			this.unitContext.run(this.newUnitContext(unit.unitPath), async () =>
+				this.readTerragruntConfig(await this.evaluateFile(unit.unitPath, unitScope.content, unitScope.workspaceRoot), false))
+		)));
+		if (unresolved.length > 0) {
+			const [first] = unresolved;
+			throw new UnresolvedRenderValueError(`get_working_dir() reads ${unit.unitPath}, where ${first.field} in ${first.file} is unresolved: ${first.reason}`);
+		}
+		const run = this.options.runSettings;
+		const warn = (message: string): void => this.warnOnce(message);
+		const source = rewriteLegacyGcsPublicSource(
+			terraformSourceURL(run?.source ?? '', run?.sourceMap ?? new Map(), unit.originalPath, config.terraform?.source),
+			run?.legacyGcsPublicPrefix ?? false,
+			warn
+		);
+		return terraformSourceWorkingDir(source, unit.downloadDir, unit.unitDir, warn);
 	}
 
 	private runCommand(scope: Scope, program: string, args: string[]): string {
@@ -1490,194 +1851,281 @@ export class ConfigEvaluator {
 	}
 
 	/**
-	 * Every `generate` block that applies to a unit, by label.
-	 *
-	 * Inherited through includes, which is the whole reason this is not simply
-	 * a read of the unit's own blocks: the near-universal arrangement puts the
-	 * blocks in a root configuration and the units include it, so a unit's own
-	 * file usually declares none. Rendering only the unit's own left the
-	 * generated files unwritten, and OpenTofu then ran against a directory
-	 * whose `.tf` files referenced locals nothing had defined -- "Undefined
-	 * local local.base_terragrunt_dir", from a `main.tf` that was correct.
-	 *
-	 * Includes are read first and the unit's own last, so a unit overrides an
-	 * inherited block of the same label rather than gaining a second one.
-	 * Each block is evaluated in the scope that DECLARED it, because its
-	 * contents interpolate that file's locals.
+	 * The scope a file merged into a unit is decoded in: its own, for its locals and the files it reads, with the
+	 * unit's directory and includes, since Terragrunt parses an included file for the unit that includes it and
+	 * `get_terragrunt_dir()` and `get_parent_terragrunt_dir()` there answer about that unit.
 	 */
-	private async readGenerateBlocks(result: FileResult): Promise<Map<string, RuntimeValue<ValueType>>> {
-		const blocks = new Map<string, RuntimeValue<ValueType>>();
-		const unresolvedByLabel = new Map<string, Array<{file: string; field: string; reason: string}>>();
-		const collect = async (from: FileResult): Promise<void> => {
-			for (const include of from.scope.includes.values()) {
-				await collect(include.result);
-			}
-			if (from.scope.autoinclude) await collect(from.scope.autoinclude);
-			// The declaring file's locals, the INCLUDING unit's paths. An
-			// inherited block interpolates the root's locals, so it has to be
-			// evaluated where they are defined; but `get_terragrunt_dir` and
-			// `get_parent_terragrunt_dir` in the same block are questions
-			// about the unit being rendered, and the root has no including
-			// config of its own to answer the second one with.
-			const scope: Scope = from === result
-				? from.scope
-				: { ...from.scope, unitDir: result.scope.dir, includes: result.scope.includes };
-			for (const [label, attributes] of from.scope.generate) {
-				const rendered = new Map<string, RuntimeValue<ValueType>>();
-				const unresolved: Array<{file: string; field: string; reason: string}> = [];
-				for (const [name, node] of attributes) {
-					try {
-						// What a generate block renders is written to a file, which a value sops left encrypted must
-						// never reach.
-						rendered.set(name, computable(await this.evalNode(node, scope)));
-					} catch (error) {
-						if (!this.options.partialRender || !(error instanceof UnresolvedRenderValueError)) throw error;
-						unresolved.push({file: from.filePath, field: `generate.${label}.${name}`, reason: error.message});
-					}
-				}
-				blocks.set(label, makeObjectValue(rendered));
-				unresolvedByLabel.set(label, unresolved);
-			}
-		};
-		await collect(result);
-		for (const unresolved of unresolvedByLabel.values()) this.renderUnresolved.push(...unresolved);
-		return blocks;
+	private mergedScope(from: FileResult, unit: FileResult): Scope {
+		return from === unit ? from.scope : { ...from.scope, unitDir: unit.scope.dir, includes: unit.scope.includes };
 	}
 
 	/**
-	 * A configuration as one object, as `render` writes it and `read_terragrunt_config` gives it.
-	 *
-	 * @param result the evaluated configuration.
-	 * @param read whether `read_terragrunt_config` is reading it. Where an unknown value is not a failure (a partial
-	 *   render or a sops file read as written), its `locals` and `inputs` then hold placeholders for the values that
-	 *   cannot be known yet, so the reader can read the rest and only what reads a placeholder is unknown. Otherwise a
-	 *   field that cannot be known is left out and reported.
-	 * @returns the configuration object.
+	 * One file's configuration as the decoder reads it: its blocks and its attributes other than `inputs`, each
+	 * attribute evaluated in the given scope when it is read. A value that cannot be known yet is recorded as
+	 * unresolved and read as unset. What is written to a file, a `generate` block's or the backend's, may not hold a
+	 * value sops left encrypted.
 	 */
-	private async readConfigObject(result: FileResult, read = false): Promise<RuntimeValue<ValueType>> {
-		const placeholders = read && (this.options.partialRender === true || this.options.readEncryptedSops === true);
-		if (!placeholders) {
-			for (const [name, issue] of result.unresolvedInputs) {
-				this.renderUnresolved.push({file: issue.file, field: `inputs.${name}`, reason: issue.reason});
+	private configBody(result: FileResult, scope: Scope, values?: Map<string, RuntimeValue<ValueType>[]>): ConfigBody {
+		const file = result.filePath;
+		const attribute = (field: string, node: TNode, written: boolean, within: Scope) => async (): Promise<Plain | typeof UNRESOLVED> => {
+			const value = await this.renderField(file, field, async () => {
+				const evaluated = await this.evalNode(node, within);
+				return written ? computable(evaluated) : evaluated;
+			});
+			if (value === undefined) return UNRESOLVED;
+			values?.set(field, [...(values.get(field) ?? []), value]);
+			return runtimeValueToPlain(value);
+		};
+		const blockBody = (node: TNode, where: string, path: string, writes: boolean, within: Scope): ConfigBody => {
+			const body: ConfigBody = { where, attributes: new Map(), blocks: [] };
+			for (const child of node.children ?? []) {
+				if (child.type === 'attribute') body.attributes.set(String(child.value), attribute(`${path}.${String(child.value)}`, requiredValueNode(child), writes, within));
+				else if (child.type === 'block') body.blocks.push(block(child, path, writes));
 			}
-		}
-		const output = new Map<string, RuntimeValue<ValueType>>();
-		let locals = new Map<string, RuntimeValue<ValueType>>();
-		if (placeholders) {
-			locals = await this.localsMap(result.scope);
-		} else {
-			for (const name of result.scope.locals.keys()) {
-				const value = await this.renderField(result.filePath, `locals.${name}`, () => this.resolveLocal(result.scope, name));
-				if (value !== undefined) locals.set(name, value);
+			return body;
+		};
+		const block = (node: TNode, prefix: string, written: boolean): ConfigBlock => {
+			const type = String(node.value);
+			const labels = (node.children ?? []).filter(child => child.type === 'parameter').map(child => String(child.value));
+			const path = [prefix, type, ...labels].filter(Boolean).join('.');
+			const writes = written || type === 'generate' || type === 'remote_state';
+			const where = `${file}: ${type}${labels.map(label => ` "${label}"`).join('')}`;
+			const configBlock: ConfigBlock = { type, labels, body: blockBody(node, where, path, writes, scope) };
+			if (prefix === '' && type === 'dependency' && (node.children ?? []).some(child => child.type === 'block' && child.value === EXPANSION_BLOCK)) {
+				configBlock.expansion = {
+					elements: async () => (await this.expandBlock(node, scope))!.map(element => ({
+						key: element.key,
+						body: blockBody(node, where, instanceAddress(path, element.key), writes, element.scope)
+					})),
+					source: async () => {
+						const id = `${file}:${node.location!.start.offset}`;
+						if (node.hclText === undefined) {
+							return { id, text: scope.content.slice(node.location!.start.offset, node.location!.end.offset), asCty: await this.bodyAsCty(node, scope) };
+						}
+						// Terragrunt reads the body of a JSON block back from the HCL it quotes the block as.
+						const quoted = parseHclSyntax(node.hclText, file, 'quoted.hcl') as TNode;
+						return { id, text: node.hclText, asCty: await this.bodyAsCty(quoted.children![0], { ...scope, content: node.hclText }) };
+					}
+				};
 			}
-		}
-		const inputs = new Map(result.inputs ?? []);
-		if (placeholders) {
-			for (const [name, issue] of result.unresolvedInputs) inputs.set(name, unresolvedPlaceholder(new UnresolvedRenderValueError(issue.reason)));
-		}
-		output.set('dependencies', makeNullValue());
-		output.set('dependency', makeObjectValue(new Map()));
-		output.set('download_dir', makeStringValue(''));
-		output.set('feature', makeObjectValue(new Map()));
-		output.set('generate', makeObjectValue(await this.readGenerateBlocks(result)));
-		output.set('iam_assume_role_duration', makeNullValue());
-		output.set('iam_assume_role_session_name', makeStringValue(''));
-		output.set('iam_role', makeStringValue(''));
-		output.set('iam_web_identity_token', makeStringValue(''));
-		output.set('terraform_binary', makeStringValue(''));
-		output.set('terraform_version_constraint', makeStringValue(''));
-		output.set('terragrunt_version_constraint', makeStringValue(''));
-		output.set('locals', locals.size > 0 ? makeObjectValue(locals) : makeNullValue());
-		output.set('inputs', makeObjectValue(inputs));
-		const terraform = new Map<string, RuntimeValue<ValueType>>();
-		for (const [name, node] of result.scope.terraform) {
-			const value = await this.renderField(result.filePath, `terraform.${name}`, () => this.evalNode(node, result.scope));
-			if (value !== undefined) terraform.set(name, value);
-		}
-		const terraformDefaults = new Map<string, RuntimeValue<ValueType>>([
-			['after_hook', makeObjectValue(new Map())],
-			['before_hook', makeObjectValue(new Map())],
-			['copy_terraform_lock_file', makeNullValue()],
-			['error_hook', makeObjectValue(new Map())],
-			['exclude_from_copy', makeNullValue()],
-			['extra_arguments', makeObjectValue(new Map())],
-			['include_in_copy', makeNullValue()]
-		]);
-		for (const [name, value] of terraform) terraformDefaults.set(name, value);
-		const terraformBlock = result.scope.blocks.find(block => block.value === 'terraform');
-		if (terraformBlock) {
-			for (const child of terraformBlock.children ?? []) {
-				if (child.type !== 'block') continue;
+			return configBlock;
+		};
+		const body: ConfigBody = { where: file, attributes: new Map(), blocks: [] };
+		for (const child of result.scope.ast.children ?? []) {
+			if (child.type === 'block') body.blocks.push(block(child, '', false));
+			else if (child.type === 'assignment' && String(child.value) !== 'inputs') {
 				const name = String(child.value);
-				const value = await this.renderField(result.filePath, `terraform.${name}`, () => this.evaluateBlock(child, result.scope));
-				if (value === undefined) continue;
-				const labels = (child.children ?? []).filter(item => item.type === 'parameter').map(item => String(item.value));
-				if (labels.length > 0) {
-					const current = terraformDefaults.get(name);
-					const entries = current && (current.type === 'object' || current.type === 'block') ? new Map(current.value as Map<string, RuntimeValue<ValueType>>) : new Map<string, RuntimeValue<ValueType>>();
-					entries.set(labels[0], value);
-					terraformDefaults.set(name, makeObjectValue(entries));
-				} else {
-					terraformDefaults.set(name, value);
-				}
+				body.attributes.set(name, attribute(name, requiredValueNode(child, 'root_assignment_identifier'), name === 'generate' || name === 'remote_state', scope));
 			}
 		}
-		output.set('terraform', makeObjectValue(terraformDefaults));
-		for (const block of result.scope.blocks) {
-			// `generate` is read above, inherited blocks with the unit's own, each in the scope that declares it.
-			if (['locals', 'terraform', 'include', 'generate'].includes(String(block.value))) continue;
-			const name = String(block.value);
-			const labels = (block.children ?? []).filter(child => child.type === 'parameter').map(child => String(child.value));
-			// remote_state's config is written to the backend file it generates, which a value sops left encrypted must
-			// never reach.
-			const value = await this.renderField(
-				result.filePath,
-				`${name}${labels[0] ? `.${labels[0]}` : ''}`,
-				async () => name === 'remote_state'
-					? computable(await this.evaluateBlock(block, result.scope))
-					: this.evaluateBlock(block, result.scope)
-			);
-			if (value === undefined) continue;
-			if (labels.length > 0) {
-				const existing = output.get(name);
-				const entries = existing && (existing.type === 'object' || existing.type === 'block')
-					? new Map(existing.value as Map<string, RuntimeValue<ValueType>>)
-					: new Map<string, RuntimeValue<ValueType>>();
-				entries.set(labels[0], value);
-				output.set(name, makeObjectValue(entries));
-			} else if (!output.has(name) || (output.get(name)?.type === 'object' && (output.get(name)?.value as Map<string, RuntimeValue<ValueType>>).size === 0)) {
-				output.set(name, value);
-			}
-		}
-		for (const [name, node] of result.scope.rootAttrs) {
-			const value = await this.renderField(result.filePath, name, () => this.evalNode(node, result.scope));
-			if (value !== undefined) output.set(name, value);
-		}
-		return makeObjectValue(output);
+		return body;
 	}
 
-	private async evaluateBlock(block: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
-		const values = new Map<string, RuntimeValue<ValueType>>();
-		for (const child of block.children ?? []) {
-			if (child.type !== 'attribute') continue;
-			const value = child.children?.find(item => item.type !== 'attribute_identifier');
-			if (value) values.set(String(child.value), await this.evalNode(value, scope));
+	/**
+	 * Checks the `dependencies` paths of each file merged into the unit as Terragrunt does when it converts the file for
+	 * the unit: the unit's own, its autoinclude and each include it merges, in the order {@link readTerragruntConfig}
+	 * decodes them, each against the unit's folder. Only the `dependencies` block of each is decoded.
+	 *
+	 * @throws DependencyDirNotFoundError for the first file naming a path that is not a directory.
+	 */
+	private async checkUnitDependencyDirs(result: FileResult): Promise<void> {
+		const files = [result];
+		if (result.scope.autoinclude) files.push(result.scope.autoinclude);
+		for (const name of [...result.scope.includes.keys()].reverse()) {
+			const include = result.scope.includes.get(name)!;
+			if (include.mergeStrategy !== 'no_merge') files.push(include.result);
 		}
+		for (const file of files) {
+			await checkDependencyDirs(await decodeDependencies(this.configBody(file, this.mergedScope(file, result))), result.scope.dir);
+		}
+	}
+
+	/**
+	 * A block's body as Terragrunt's BodyAsCty gives it for `render --json`, the way a JSON configuration writes it:
+	 * each attribute's value where it can be evaluated with no variables and no functions, and otherwise the template a
+	 * JSON configuration spells the expression with; a nested block as an object of its own.
+	 *
+	 * @param block the block.
+	 * @param scope the scope of the file it is written in.
+	 * @throws Error for a nested block with labels, which JSON cannot write as one object.
+	 */
+	private async bodyAsCty(block: TNode, scope: Scope): Promise<Record<string, Plain>> {
+		const attributes: Record<string, Plain> = {};
+		const blocks: Record<string, Plain> = {};
 		for (const child of block.children ?? []) {
-			if (child.type !== 'block') continue;
-			const name = String(child.value);
-			const value = await this.evaluateBlock(child, scope);
-			const labels = (child.children ?? []).filter(item => item.type === 'parameter').map(item => String(item.value));
-			if (labels.length > 0) {
-				const current = values.get(name);
-				const entries = current && (current.type === 'object' || current.type === 'block') ? new Map(current.value as Map<string, RuntimeValue<ValueType>>) : new Map<string, RuntimeValue<ValueType>>();
-				entries.set(labels[0], value);
-				values.set(name, makeObjectValue(entries));
-			} else {
-				values.set(name, value);
+			if (child.type === 'attribute') {
+				attributes[String(child.value)] = await this.exprAsCty(requiredValueNode(child), scope);
+			} else if (child.type === 'block') {
+				const labels = (child.children ?? []).filter(entry => entry.type === 'parameter');
+				if (labels.length > 0) {
+					const header = (child.children ?? []).find(entry => entry.type === 'block_identifier')!;
+					throw new Error(`${hclRange(scope.filePath, scope.content, header.location!.start.offset, labels.at(-1)!.location!.end.offset)}: cannot render this block as JSON`);
+				}
+				blocks[String(child.value)] = await this.bodyAsCty(child, scope);
 			}
 		}
-		return makeObjectValue(values);
+		return { ...attributes, ...blocks };
+	}
+
+	/**
+	 * One expression as BodyAsCty writes it: a template rebuilt from its own source, unevaluated; an object or a tuple
+	 * one element at a time, unless an object's key cannot be known without evaluating it; anything else its value
+	 * when it reads no variable and calls no function, and otherwise `${…}` around its source, the template a JSON
+	 * configuration writes an expression with.
+	 */
+	private async exprAsCty(node: TNode, scope: Scope): Promise<Plain> {
+		const text = (expression: TNode): string => expressionSource(expression, scope.content);
+		switch (node.type) {
+			case 'string_lit':
+				return escapeTemplateMarkers(String(node.value));
+			case 'interpolated_string': {
+				const parts = node.children ?? [];
+				// A template that is one interpolation and nothing else is HCL's TemplateWrapExpr, which keeps the type of
+				// what it reads.
+				if (parts.length === 1 && parts[0].type === 'interpolation') return `\${${text(parts[0].children![0])}}`;
+				return parts.map(part => {
+					if (part.type === 'string_lit') return escapeTemplateMarkers(String(part.value));
+					if (part.type === 'interpolation') return `\${${text(part.children![0])}}`;
+					// A directive is written in template syntax already, its markers included.
+					return scope.content.slice(part.location!.start.offset, part.location!.end.offset);
+				}).join('');
+			}
+			case 'object': {
+				const out: Record<string, Plain> = {};
+				for (const item of node.children ?? []) {
+					// A key JSON cannot spell, such as one computed: the object goes back whole, as one interpolation.
+					if ((item.children ?? []).some(child => child.type === 'object_key')) return `\${${text(node)}}`;
+					out[String(item.value)] = await this.exprAsCty(requiredValueNode(item), scope);
+				}
+				return out;
+			}
+			case 'array_lit': {
+				const out: Plain[] = [];
+				for (const element of node.children ?? []) out.push(await this.exprAsCty(element, scope));
+				return out;
+			}
+			default:
+				if (variableRoots(node).length === 0 && !callsFunction(node)) {
+					try {
+						return runtimeValueToPlain(await this.evalNode(node, scope));
+					} catch {
+						// Unevaluable on its own, as HCL finds it with no context: written as the template.
+					}
+				}
+				return `\${${text(node)}}`;
+		}
+	}
+
+	/**
+	 * The configuration of the unit a file result is for, decoded and merged as Terragrunt's ParseConfig does: the
+	 * unit's own, then its autoinclude merged over it shallowly, then each include merged under it, the last first,
+	 * by the include's strategy. The locals are the unit's own and the exclude block the unit's when it has one; the
+	 * inputs are those the evaluation merged. With `withOutputs`, each enabled dependency that does not skip its
+	 * outputs carries them, except an element of an expanded block, which is never written with its outputs. Without
+	 * `withValues`, the locals and inputs are left for the caller to read. Each value a field was evaluated to is added
+	 * to `written`, by the field's path, for the types it has.
+	 *
+	 * @throws Error for each fault Terragrunt finds decoding a file or merging them, among them a dependency label
+	 *   declared both with and without an expansion.
+	 */
+	private async readTerragruntConfig(result: FileResult, withOutputs: boolean, withValues = true, written?: Map<string, RuntimeValue<ValueType>[]>): Promise<TerragruntConfig> {
+		for (const [name, issue] of withValues ? result.unresolvedInputs : []) {
+			this.recordUnresolved({file: issue.file, field: `inputs.${name}`, reason: issue.reason});
+		}
+		// Terragrunt converts each file merged into the unit for the unit, in its folder.
+		const unitDir = result.scope.dir;
+		const own = await this.decodeFile(result, result.scope, unitDir, written);
+		const autoinclude = result.scope.autoinclude;
+		if (autoinclude) mergeShallow(own, await this.decodeFile(autoinclude, this.mergedScope(autoinclude, result), unitDir, written));
+		let config = own;
+		for (const name of [...result.scope.includes.keys()].reverse()) {
+			const include = result.scope.includes.get(name)!;
+			if (include.mergeStrategy === 'no_merge') continue;
+			const included = await this.decodeFile(include.result, this.mergedScope(include.result, result), unitDir, written);
+			if (include.mergeStrategy === 'deep') mergeDeep(included, config);
+			else mergeShallow(included, config);
+			config = included;
+		}
+		if (own.exclude) config.exclude = own.exclude;
+		const expanded = new Set(config.dependencyBlocks.filter(dependency => dependency.instance).map(dependency => dependency.name));
+		const collision = config.dependencyBlocks.find(dependency => !dependency.instance && expanded.has(dependency.name));
+		if (collision) throw new Error(dependencyLabelCollisionMessage(collision.name));
+
+		if (withValues) {
+			const locals: Record<string, Plain> = {};
+			for (const name of result.scope.locals.keys()) {
+				const value = await this.renderField(result.filePath, `locals.${name}`, () => this.resolveLocal(result.scope, name));
+				if (value !== undefined) locals[name] = runtimeValueToPlain(value);
+			}
+			config.locals = Object.keys(locals).length > 0 ? locals : undefined;
+			config.inputs = result.inputs === null ? undefined : runtimeValueToPlain(makeObjectValue(result.inputs)) as Record<string, Plain>;
+		}
+
+		for (const dependency of withOutputs ? config.dependencyBlocks : []) {
+			if (dependency.instance || dependency.enabled === false || dependency.skipOutputs === true) continue;
+			const value = await this.renderField(result.filePath, `dependency.${dependency.name}`, () => this.dependencyValue(dependency.name, result.scope));
+			if (value === undefined) continue;
+			const outputs = (runtimeValueToPlain(value) as Record<string, Plain>).outputs;
+			dependency.outputs = outputs === undefined ? null : outputs;
+			const typed = (unwrapSensitive(value).value as Map<string, RuntimeValue<ValueType>>).get('outputs');
+			if (typed) written?.set(`dependency.${dependency.name}.outputs`, [typed]);
+		}
+		return config;
+	}
+
+	/**
+	 * A configuration as `read_terragrunt_config()` gives it. Where an unknown value is not a failure (a partial render
+	 * or a sops file read as written), its `locals` and `inputs` hold placeholders for the values that cannot be known
+	 * yet, so the reader can read the rest and only what reads a placeholder is unknown. Otherwise a field that cannot
+	 * be known is left out and reported.
+	 *
+	 * @param result the evaluated configuration.
+	 * @returns the configuration object.
+	 */
+	private async readConfigValue(result: FileResult): Promise<RuntimeValue<ValueType>> {
+		const placeholders = this.options.partialRender === true || this.options.readEncryptedSops === true;
+		const written = new Map<string, RuntimeValue<ValueType>[]>();
+		const config = terragruntConfigValue(
+			await this.readTerragruntConfig(result, true, !placeholders, written),
+			(field, plain) => written.get(field)?.find(value => samePlain(runtimeValueToPlain(value), plain))
+		);
+		if (!placeholders) return config;
+		const fields = new Map(config.value as Map<string, RuntimeValue<ValueType>>);
+		const locals = await this.localsMap(result.scope);
+		fields.set('locals', locals.size > 0 ? partialAsCty(makeObjectValue(locals)) : makeNullValue(ctyDynamic));
+		const inputs = new Map(result.inputs ?? []);
+		for (const [name, issue] of result.unresolvedInputs) inputs.set(name, unresolvedPlaceholder(new UnresolvedRenderValueError(issue.reason)));
+		fields.set('inputs', result.inputs === null && inputs.size === 0 ? makeNullValue(ctyDynamic) : partialAsCty(makeObjectValue(inputs)));
+		return makeObjectValue(fields);
+	}
+
+	/**
+	 * One file's configuration, decoded as Terragrunt's ParseConfig decodes it before any merge: its `expansion`
+	 * blocks checked for spelling first, and its dependency blocks checked for two that claim one dependency, by
+	 * address or by `config_path`.
+	 *
+	 * @param result the file.
+	 * @param scope the scope it is decoded in.
+	 * @param unitDir the folder of the unit it is decoded for.
+	 * @param written where each field's evaluated values are added, as configBody adds them.
+	 */
+	private async decodeFile(result: FileResult, scope: Scope, unitDir: string, written?: Map<string, RuntimeValue<ValueType>[]>): Promise<TerragruntConfig> {
+		assertExpansionSpelling(scope);
+		const config = await decodeConfigFile(this.configBody(result, scope, written), unitDir);
+		// Terragrunt reports the first address claimed twice, and only when there is none, the first config_path.
+		if (this.reportDuplicateDependencies(result.filePath, config.dependencyBlocks.map(dependencyAddress))) return config;
+		const seen = new Map<string, string>();
+		for (const dependency of config.dependencyBlocks) {
+			if (dependency.enabled === false || typeof dependency.configPath !== 'string') continue;
+			const resolved = path.resolve(path.dirname(result.filePath), dependency.configPath);
+			const first = seen.get(resolved);
+			if (first !== undefined) {
+				this.duplicateDependencyFound(duplicateDependencyConfigPathMessage(result.filePath, first, dependencyAddress(dependency), dependency.configPath));
+				break;
+			}
+			seen.set(resolved, dependencyAddress(dependency));
+		}
+		return config;
 	}
 
 	private async readTFVars(target: string, content: string): Promise<RuntimeValue<ValueType>> {
@@ -1749,13 +2197,17 @@ export class ConfigEvaluator {
 			const frame = scope.comprehension[index];
 			if (!frame.has(namespace)) continue;
 			const value = frame.get(namespace)!;
-			return parts.length === 1 ? value : this.traverse(value, parts.slice(1), namespace);
+			return parts.length === 1 ? value : this.traverse(value, parts.slice(1), 1);
 		}
 
 		if (namespace === 'local') {
 			if (parts.length < 2) throw new Error('local reference requires a name');
+			// Terragrunt reports an undefined local read inside a locals block over the whole reference, and one read
+			// anywhere else at its name.
+			const insideLocals = (this.localResolutionPath.getStore() ?? []).length > 0;
+			if (!insideLocals && !scope.locals.has(parts[1])) throw new ReferenceStepError(`Undefined local value "${parts[1]}"`, 1);
 			const value = await this.resolveLocal(scope, parts[1]);
-			return this.traverse(value, parts.slice(2), parts[1]);
+			return this.traverse(value, parts.slice(2), 2);
 		}
 
 		if (namespace === 'include') {
@@ -1769,7 +2221,7 @@ export class ConfigEvaluator {
 		if (namespace === 'dependency') {
 			if (parts.length < 2) throw new Error('dependency reference requires a name');
 			const dependency = await this.dependencyValue(parts[1], scope);
-			return this.traverse(dependency, parts.slice(2), parts[1]);
+			return this.traverse(dependency, parts.slice(2), 2);
 		}
 
 		throw new Error(`Undefined reference "${parts.join('.')}"`);
@@ -1779,11 +2231,15 @@ export class ConfigEvaluator {
 	 * The value of `dependency.<name>` for the unit being evaluated. Every reference to a dependency, in the unit or
 	 * in a file merged into it, shares one resolution.
 	 *
+	 * A block expanded with `count` or `for_each` gives an object of its elements by key, each what an unexpanded
+	 * block gives, so `dependency.<name>[key].outputs` reads one element, as Terragrunt's DependencyBlocksToCtyValue
+	 * encodes it.
+	 *
 	 * @param name the dependency's label.
 	 * @param referencingScope the scope the reference is written in, which may be a merged file still being evaluated.
-	 * @returns `{ outputs: … }` as the resolver gives it.
+	 * @returns `{ outputs: … }` as the resolver gives it, or the elements' by key.
 	 * @throws UnresolvedDependencyError when the dependency is declared but has no outputs yet; an Error when it is not
-	 *   declared, is declared incorrectly, or reads itself.
+	 *   declared, is declared incorrectly, is declared both with and without an expansion, or reads itself.
 	 */
 	private async dependencyValue(name: string, referencingScope: Scope): Promise<RuntimeValue<ValueType>> {
 		const unit = referencingScope.unit;
@@ -1801,7 +2257,7 @@ export class ConfigEvaluator {
 		if (!resolution) {
 			resolution = this.dependencyResolutionPath.run(
 				[...resolving, name],
-				() => this.resolveUnitDependency(unit, name, referencingScope)
+				() => this.resolveNamedDependency(unit, name, referencingScope)
 			);
 			unit.resolved.set(name, resolution);
 		}
@@ -1811,23 +2267,60 @@ export class ConfigEvaluator {
 	}
 
 	/**
-	 * Finds a dependency in the unit's merged blocks, evaluates its attributes where each is written, and asks the
-	 * resolver for its outputs.
+	 * Finds every block or element of the unit's merged dependency blocks with a label, and resolves each.
+	 *
+	 * @returns the block's value, or its elements' by key; undefined when one of them has no outputs to give.
+	 */
+	private async resolveNamedDependency(unit: UnitContext, name: string, referencingScope: Scope): Promise<RuntimeValue<ValueType> | undefined> {
+		unit.declarations ??= this.dependencyDeclarations(unit, referencingScope);
+		const declarations = [...(await unit.declarations).values()].filter(declaration => declaration.name === name);
+		if (declarations.length === 0) throw new Error(`No dependency "${name}" block in ${unit.unitPath} or the configurations it includes`);
+		const elements = declarations.filter(declaration => declaration.key !== undefined);
+		if (elements.length === 0) return this.resolveUnitDependency(unit, declarations[0]);
+		if (elements.length !== declarations.length) throw new Error(dependencyLabelCollisionMessage(name));
+		const values = new Map<string, RuntimeValue<ValueType>>();
+		for (const element of elements) {
+			const address = instanceAddress(name, element.key);
+			// Its keys are known whatever its outputs are, so a key it lacks is still a fault.
+			values.set(
+				instanceKeyText(element.key!),
+				await this.resolveUnitDependency(unit, element)
+					?? makeObjectValue(new Map([['outputs', unresolvedPlaceholder(new UnresolvedDependencyError(address))]]))
+			);
+		}
+		return makeObjectValue(values);
+	}
+
+	/**
+	 * Evaluates one dependency's attributes where each is written and asks the resolver for its outputs.
 	 *
 	 * @returns what the resolver gives, or undefined when there is no resolver or it has no outputs to give.
 	 */
-	private async resolveUnitDependency(unit: UnitContext, name: string, referencingScope: Scope): Promise<RuntimeValue<ValueType> | undefined> {
-		unit.declarations ??= this.dependencyDeclarations(unit, referencingScope);
-		const declaration = (await unit.declarations).get(name);
-		if (!declaration) throw new Error(`No dependency "${name}" block in ${unit.unitPath} or the configurations it includes`);
+	private async resolveUnitDependency(unit: UnitContext, declaration: DependencyDeclaration): Promise<RuntimeValue<ValueType> | undefined> {
+		const name = instanceAddress(declaration.name, declaration.key);
 		const where = `dependency "${name}" in ${declaration.declaredIn}`;
-		if (!declaration.configPath) throw new Error(`${where} is missing config_path`);
+		const flag = async (attribute: DependencyAttribute | undefined, field: string, absent: boolean): Promise<boolean> => {
+			if (!attribute) return absent;
+			const value = unwrapSensitive(await this.evalNode(attribute.node, attribute.scope));
+			if (value.type === 'null') return absent;
+			const converted = convertToBool(value);
+			if (converted === null) throw new Error(`${where}: ${field} must be a bool`);
+			return converted;
+		};
+		const enabled = await flag(declaration.enabled, 'enabled', true);
+		const skipOutputs = await flag(declaration.skipOutputs, 'skip_outputs', false);
 
-		const configPath = await this.evalNode(declaration.configPath.node, declaration.configPath.scope);
-		if (configPath.type !== 'string' || String(configPath.value) === '') throw new Error(`${where}: config_path must be a non-empty string`);
-		// Terragrunt resolves config_path against the unit's directory, wherever the block is written.
-		const target = path.resolve(unit.unitDir, String(configPath.value));
-		const targetConfigPath = await dependencyTargetConfig(target, where);
+		let target: DependencyRequest['target'];
+		// Terragrunt reads nothing from a dependency that is disabled or skips its outputs, so its config_path need not
+		// name anything that exists.
+		if (enabled && !skipOutputs) {
+			if (!declaration.configPath) throw new Error(`${where} is missing config_path`);
+			const configPath = await this.evalNode(declaration.configPath.node, declaration.configPath.scope);
+			if (configPath.type !== 'string' || String(configPath.value) === '') throw new Error(`${where}: config_path must be a non-empty string`);
+			// Terragrunt resolves config_path against the unit's directory, wherever the block is written.
+			const targetConfigPath = await dependencyTargetConfig(path.resolve(unit.unitDir, String(configPath.value)), where);
+			target = { configPath: targetConfigPath, dir: path.dirname(targetConfigPath) };
+		}
 
 		let mockOutputs: RuntimeValue<ValueType> | undefined;
 		for (const attribute of declaration.mockOutputs) {
@@ -1860,8 +2353,9 @@ export class ConfigEvaluator {
 			name,
 			unitPath: unit.unitPath,
 			declaredIn: declaration.declaredIn,
-			targetConfigPath,
-			targetDir: path.dirname(targetConfigPath),
+			...(target !== undefined ? { target } : {}),
+			enabled,
+			skipOutputs,
 			...(mockOutputs !== undefined ? { mockOutputs } : {}),
 			...(mockOutputsAllowedTerraformCommands !== undefined ? { mockOutputsAllowedTerraformCommands } : {})
 		};
@@ -1869,10 +2363,11 @@ export class ConfigEvaluator {
 	}
 
 	/**
-	 * The unit's `dependency` blocks by name after Terragrunt's include merge. The sibling autoinclude's block
-	 * replaces the unit's of the same name; each direct include is then merged beneath, the last include first: a
-	 * shallow include's block is replaced whole by a higher one of the same name, a deep include's has `config_path`
-	 * overridden, its `mock_outputs` deep-merged and its allowed commands concatenated. An include with
+	 * The unit's `dependency` blocks by address after Terragrunt's include merge, each block expanded into its
+	 * elements first, as each file decodes its own. The sibling autoinclude's block replaces the unit's of the same
+	 * address; each direct include is then merged beneath, the last include first: a shallow include's block is
+	 * replaced whole by a higher one of the same address, a deep include's has `config_path`, `enabled` and
+	 * `skip_outputs` overridden, its `mock_outputs` deep-merged and its allowed commands concatenated. An include with
 	 * `merge_strategy = "no_merge"` contributes nothing.
 	 */
 	private async dependencyDeclarations(unit: UnitContext, referencingScope: Scope): Promise<Map<string, DependencyDeclaration>> {
@@ -1885,7 +2380,9 @@ export class ConfigEvaluator {
 			if (await pathExists(autoPath)) top.push(await this.mergedFileScope(unit, autoPath, referencingScope));
 		}
 		for (const scope of top) {
-			for (const [name, block] of dependencyBlocks(scope)) declarations.set(name, dependencyDeclaration(block, scope));
+			for (const declaration of await this.fileDependencyDeclarations(scope)) {
+				declarations.set(instanceAddress(declaration.name, declaration.key), declaration);
+			}
 		}
 
 		const includes: Array<{ scope: Scope; strategy: MergeStrategy }> = [];
@@ -1896,15 +2393,19 @@ export class ConfigEvaluator {
 			includes.push({ scope: await this.mergedFileScope(unit, includePath, referencingScope), strategy: mergeStrategy });
 		}
 		for (const { scope, strategy } of includes.reverse()) {
-			for (const [name, block] of dependencyBlocks(scope)) {
-				const lower = dependencyDeclaration(block, scope);
-				const higher = declarations.get(name);
+			for (const lower of await this.fileDependencyDeclarations(scope)) {
+				const address = instanceAddress(lower.name, lower.key);
+				const higher = declarations.get(address);
 				if (!higher) {
-					declarations.set(name, lower);
+					declarations.set(address, lower);
 				} else if (strategy === 'deep') {
-					declarations.set(name, {
+					declarations.set(address, {
+						name: higher.name,
+						key: higher.key,
 						declaredIn: higher.declaredIn,
 						configPath: higher.configPath ?? lower.configPath,
+						enabled: higher.enabled ?? lower.enabled,
+						skipOutputs: higher.skipOutputs ?? lower.skipOutputs,
 						mockOutputs: [...lower.mockOutputs, ...higher.mockOutputs],
 						mockOutputsAllowedTerraformCommands: [...lower.mockOutputsAllowedTerraformCommands, ...higher.mockOutputsAllowedTerraformCommands]
 					});
@@ -1912,6 +2413,133 @@ export class ConfigEvaluator {
 			}
 		}
 		return declarations;
+	}
+
+	/**
+	 * One file's `dependency` blocks as declarations, in the order they are written, each expanded block giving one per
+	 * element. Two that claim one address are reported as Terragrunt reports them, and the later one is kept.
+	 *
+	 * @throws Error for a misspelled or malformed `expansion` block, a meta-argument Terragrunt refuses, and, under the
+	 *   `duplicate-dependency-labels` strict control, two blocks claiming one address.
+	 */
+	private async fileDependencyDeclarations(scope: Scope): Promise<DependencyDeclaration[]> {
+		assertExpansionSpelling(scope);
+		const declarations: DependencyDeclaration[] = [];
+		for (const block of scope.blocks) {
+			if (block.value !== 'dependency') continue;
+			const label = (block.children ?? []).find(child => child.type === 'parameter');
+			if (!label) throw new Error(`A dependency block in ${scope.filePath} has no name`);
+			const name = String(label.value);
+			const elements = await this.expandBlock(block, scope);
+			if (elements === undefined) {
+				declarations.push(dependencyDeclaration(block, name, undefined, scope));
+				continue;
+			}
+			for (const element of elements) declarations.push(dependencyDeclaration(block, name, element.key, element.scope));
+		}
+		this.reportDuplicateDependencies(scope.filePath, declarations.map(declaration => instanceAddress(declaration.name, declaration.key)));
+		return declarations;
+	}
+
+	/**
+	 * Reports the first address two dependency blocks of one file both claim, as Terragrunt's validateUniqueDependencies
+	 * does: an error under the `duplicate-dependency-labels` strict control, and otherwise a warning, the reference
+	 * reading the later block.
+	 *
+	 * @param configPath the file.
+	 * @param addresses each block's address, in the order they are written.
+	 * @returns whether one was found.
+	 */
+	private reportDuplicateDependencies(configPath: string, addresses: readonly string[]): boolean {
+		const seen = new Set<string>();
+		for (const address of addresses) {
+			if (seen.has(address)) {
+				this.duplicateDependencyFound(duplicateDependencyMessage(configPath, address));
+				return true;
+			}
+			seen.add(address);
+		}
+		return false;
+	}
+
+	/**
+	 * Two dependency blocks claim one dependency: an error under the `duplicate-dependency-labels` strict control, and
+	 * otherwise the control's warning and the message, each once.
+	 *
+	 * @throws Error with the message under the strict control.
+	 */
+	private duplicateDependencyFound(message: string): void {
+		if (this.options.strictControls?.includes('duplicate-dependency-labels')) throw new Error(message);
+		this.warnOnce(DUPLICATE_DEPENDENCY_WARNING);
+		this.warnOnce(message);
+	}
+
+	private warnOnce(message: string): void {
+		if (this.warned.has(message)) return;
+		this.warned.add(message);
+		this.options.warn?.(message);
+	}
+
+	/**
+	 * The elements of a block expanded by its `expansion` block, each with a scope that reads its `each` or `count`, as
+	 * Terragrunt's ExpandBlock gives them; undefined for a block with no `expansion` block. The meta-argument is
+	 * evaluated in the block's own scope, which reads neither.
+	 *
+	 * @param block the `dependency` block.
+	 * @param scope the scope of the file it is written in.
+	 * @throws Error in Terragrunt's words for a labelled `expansion` block, a second one, an argument or block it does
+	 *   not take, both meta-arguments or neither, and a value of the meta-argument Terragrunt refuses.
+	 */
+	private async expandBlock(block: TNode, scope: Scope): Promise<Array<{ key: InstanceKey; scope: Scope }> | undefined> {
+		const nested = (block.children ?? []).filter(child => child.type === 'block' && child.value === EXPANSION_BLOCK);
+		if (nested.length === 0) return undefined;
+		const range = (start: TNode, end: TNode = start): string => hclRange(scope.filePath, scope.content, start.location!.start.offset, end.location!.end.offset);
+		// HCL refuses a label on any expansion block before Terragrunt looks at how many there are.
+		for (const expansion of nested) {
+			const label = (expansion.children ?? []).find(child => child.type === 'parameter');
+			if (label) throw new Error(`${range(label)}: Extraneous label for ${EXPANSION_BLOCK}; No labels are expected for ${EXPANSION_BLOCK} blocks.`);
+		}
+		const header = (node: TNode): TNode => (node.children ?? []).find(child => child.type === 'block_identifier')!;
+		if (nested.length > 1) throw new Error(duplicateExpansionBlockMessage(range(header(nested[1])), String(block.value)));
+		const expansion = nested[0];
+
+		// The expansion block is read with its schema, so anything else in it is refused, in HCL's words.
+		const metaArguments: MetaArgument[] = ['for_each', 'count'];
+		const problems: string[] = [];
+		const attributes = new Map<MetaArgument, TNode>();
+		for (const child of expansion.children ?? []) {
+			if (child.type === 'attribute') {
+				const name = String(child.value);
+				const identifier = (child.children ?? []).find(entry => entry.type === 'attribute_identifier')!;
+				if (metaArguments.includes(name as MetaArgument)) {
+					attributes.set(name as MetaArgument, child);
+					continue;
+				}
+				const suggestion = nameSuggestion(name, metaArguments);
+				problems.push(`${range(identifier)}: Unsupported argument; An argument named "${name}" is not expected here.${suggestion === undefined ? '' : ` Did you mean "${suggestion}"?`}`);
+			} else if (child.type === 'block') {
+				const type = String(child.value);
+				const detail = metaArguments.includes(type as MetaArgument)
+					? ` Did you mean to define argument "${type}"? If so, use the equals sign to assign it a value.`
+					: '';
+				problems.push(`${range(header(child))}: Unsupported block type; Blocks of type "${type}" are not expected here.${detail}`);
+			}
+		}
+		if (problems.length > 0) throw new Error(problems.length === 1 ? problems[0] : `${problems[0]}, and ${problems.length - 1} other diagnostic(s)`);
+		const forEach = attributes.get('for_each');
+		const count = attributes.get('count');
+		if (forEach && count) throw new Error(conflictingMetaArgumentsMessage(range(header(expansion))));
+		const attribute = count ?? forEach;
+		if (!attribute) throw new Error(missingMetaArgumentMessage(range(header(expansion))));
+
+		const valueNode = requiredValueNode(attribute);
+		const value = await this.evalNode(valueNode, scope);
+		const attributeRange = range((attribute.children ?? []).find(entry => entry.type === 'attribute_identifier')!, valueNode);
+		const elements = count ? countElements(value, attributeRange) : forEachElements(value, attributeRange);
+		return elements.map(element => ({
+			key: element.key,
+			scope: { ...scope, comprehension: [...scope.comprehension, element.variables] }
+		}));
 	}
 
 	/**
@@ -1957,25 +2585,34 @@ export class ConfigEvaluator {
 		return locals;
 	}
 
+	/**
+	 * Resolves the part of an `include.<name>` reference after its name.
+	 *
+	 * @param include the include it names.
+	 * @param parts the steps after the include's name, which are the reference's parts from index 2.
+	 * @returns the value the steps lead to.
+	 */
 	private async resolveIncludePath(include: IncludeRef, parts: string[]): Promise<RuntimeValue<ValueType>> {
 		if (parts.length === 0) throw new Error('include reference requires a path');
 		const head = parts[0];
 		const result = include.result;
+		// Terragrunt carries an included file's locals and inputs through JSON, so they hold objects and tuples.
 		if (head === 'locals') {
 			// `include.<name>.locals` with no trailing name is the whole map.
 			if (parts.length < 2) {
-				return makeObjectValue(await this.localsMap(result.scope));
+				return throughJsonValue(makeObjectValue(await this.localsMap(result.scope)));
 			}
+			if (!result.scope.locals.has(parts[1])) throw new ReferenceStepError(`Undefined local value "${parts[1]}"`, 3);
 			const value = await this.resolveLocal(result.scope, parts[1]);
-			return this.traverse(value, parts.slice(2), parts[1]);
+			return this.traverse(throughJsonValue(value), parts.slice(2), 4);
 		}
 		if (head === 'inputs') {
 			if (!result.inputs) throw new Error(`include "${parts[1]}" has no inputs`);
-			return this.traverse(makeObjectValue(result.inputs), parts.slice(1), 'inputs');
+			return this.traverse(throughJsonValue(makeObjectValue(result.inputs)), parts.slice(1), 3);
 		}
 		if (head === 'terraform') {
 			const value = await this.terraformObject(result.scope);
-			return this.traverse(value, parts.slice(1), 'terraform');
+			return this.traverse(value, parts.slice(1), 3);
 		}
 		const attrNode = result.scope.rootAttrs.get(head);
 		if (attrNode) return this.evalNode(attrNode, result.scope);
@@ -1990,54 +2627,30 @@ export class ConfigEvaluator {
 		return makeObjectValue(map);
 	}
 
-	private traverse(value: RuntimeValue<ValueType>, parts: string[], base: string): RuntimeValue<ValueType> {
-		let current = unwrapSensitive(value);
-		for (const part of parts) {
-			current = selectable(current);
-			if (current.type === 'object' || current.type === 'block') {
-				const map = current.value as Map<string, RuntimeValue<ValueType>>;
-				const next = map.get(part);
-				if (next === undefined) throw new Error(`Missing attribute "${part}" on "${base}"`);
-				current = unwrapSensitive(next);
-			} else if (current.type === 'array') {
-				const items = current.value as RuntimeValue<ValueType>[];
-				const index = Number(part);
-				if (!Number.isInteger(index) || index < 0 || index >= items.length) {
-					throw new Error(`List index ${part} out of range on "${base}"`);
-				}
-				current = unwrapSensitive(items[index]);
-			} else {
-				throw new Error(`Cannot access "${part}" on value of type ${current.type}`);
+	/**
+	 * Follows a reference's steps after its root, as HCL traverses one: a step written as a whole number, such as the
+	 * `0` of `local.zones.0`, indexes the value, and any other step takes its attribute.
+	 *
+	 * @param value the value the reference's root names.
+	 * @param parts the steps after the root.
+	 * @param firstStep the index of the first step among the reference's parts, its root being 0.
+	 * @returns the value the steps reach, carrying the sensitivity of every value along the way.
+	 * @throws ReferenceStepError naming the step that cannot be followed.
+	 */
+	private traverse(value: RuntimeValue<ValueType>, parts: string[], firstStep: number): RuntimeValue<ValueType> {
+		let current = value;
+		for (const [offset, part] of parts.entries()) {
+			const base = selectable(current);
+			try {
+				current = /^\d+$/u.test(part)
+					? indexValue(base, makeNumberValue(CtyNumber.parse(part)))
+					: attributeValue(base, part);
+			} catch (error) {
+				if (!(error instanceof Error) || isDefect(error) || error instanceof UnresolvedRenderValueError) throw error;
+				throw new ReferenceStepError(error.message, firstStep + offset);
 			}
 		}
 		return current;
-	}
-
-	private getAttribute(value: RuntimeValue<ValueType>, name: string): RuntimeValue<ValueType> {
-		const current = selectable(value);
-		if (current.type !== 'object' && current.type !== 'block') {
-			throw new Error(`Cannot access attribute "${name}" on value of type ${current.type}`);
-		}
-		const map = current.value as Map<string, RuntimeValue<ValueType>>;
-		const next = map.get(name);
-		if (next === undefined) throw new Error(`Missing attribute "${name}"`);
-		return unwrapSensitive(next);
-	}
-
-	private indexValue(base: RuntimeValue<ValueType>, index: RuntimeValue<ValueType>): RuntimeValue<ValueType> {
-		const current = selectable(base);
-		if (current.type === 'array') {
-			const items = current.value as RuntimeValue<ValueType>[];
-			return unwrapSensitive(items[sequencePosition(items.length, index)]);
-		}
-		if (current.type === 'object' || current.type === 'block') {
-			const key = index.type === 'string' ? String(index.value) : coerceToString(index);
-			const map = current.value as Map<string, RuntimeValue<ValueType>>;
-			const next = map.get(key);
-			if (next === undefined) throw new Error(`Missing key "${key}"`);
-			return unwrapSensitive(next);
-		}
-		throw new Error(`Cannot index value of type ${current.type}`);
 	}
 
 	/**
@@ -2214,7 +2827,7 @@ export class ConfigEvaluator {
 			case 'boolean_lit':
 				return makeBooleanValue(Boolean(node.value));
 			case 'null_lit':
-				return makeNullValue();
+				return makeNullValue(ctyDynamic);
 			case 'array_lit':
 				return makeArrayValue(await this.settleOperands((node.children ?? []).map(child => () => this.evalElement(child, scope)), true));
 			case 'object':
@@ -2227,12 +2840,8 @@ export class ConfigEvaluator {
 				return this.evalTemplateIf(node, scope);
 			case 'for_directive':
 				return this.evalTemplateFor(node, scope);
-			case 'ternary_expression': {
-				const [condition, whenTrue, whenFalse] = node.children ?? [];
-				const value = computable(await this.evalNode(condition, scope));
-				const truth = this.atNode(condition, scope, () => conditionValue(value));
-				return truth ? this.evalNode(whenTrue, scope) : this.evalNode(whenFalse, scope);
-			}
+			case 'ternary_expression':
+				return this.evalConditional(node, scope);
 			case 'logical_expression':
 				return this.evalLogical(node, scope);
 			case 'comparison_expression':
@@ -2245,14 +2854,14 @@ export class ConfigEvaluator {
 			}
 			case 'member_access': {
 				const member = String(node.children?.[1]?.value ?? '');
-				return this.traverse(await this.evalPartial(node.children?.[0], scope), member.split('.'), member);
+				return this.traverse(await this.evalPartial(node.children?.[0], scope), member.split('.'), 0);
 			}
 			case 'index_expression': {
 				const [collection, index] = await this.settleOperands([
 					() => this.evalPartial(node.children?.[0], scope),
 					() => this.evalNode(node.children?.[1], scope)
 				]);
-				return this.indexValue(collection, computable(index));
+				return this.atIndex(node, scope, () => indexValue(selectable(collection), computable(index)));
 			}
 			case 'range_expression': {
 				const [start, end] = (await this.evalOperands([node.children?.[0], node.children?.[1]], scope)).map(computable);
@@ -2279,14 +2888,14 @@ export class ConfigEvaluator {
 			case 'module_reference':
 			case 'dependency_reference':
 			case 'path_reference':
-				return this.resolveReference(this.referenceParts(node), scope);
+				return this.atReferenceStep(node, scope, () => this.resolveReference(referenceSteps(node).map(step => step.name), scope));
 			case 'traversal_reference':
 				return this.resolveReference([String(node.value ?? '')], scope);
 			case 'for_expression': {
 				const [identifier, collection, body] = node.children ?? [];
 				const items = await this.evalNode(collection, scope);
 				const results: RuntimeValue<ValueType>[] = [];
-				for (const [, item] of iterateValue(items)) {
+				for (const [, item] of this.atNode(collection, scope, () => forElements(unwrapSensitive(items)))) {
 					const frame = new Map<string, RuntimeValue<ValueType>>();
 					frame.set(String(identifier?.value ?? ''), item);
 					scope.comprehension.push(frame);
@@ -2303,50 +2912,62 @@ export class ConfigEvaluator {
 		}
 	}
 
-	private referenceParts(node: TNode): string[] {
-		if (node.type === 'dependency_reference') {
-			const dependencyName = node.children?.find(child => child.type === 'dependency_name')?.value;
-			const chain = node.children?.find(child => child.type === 'access_chain');
-			return [
-				'dependency',
-				String(dependencyName ?? ''),
-				...(chain?.children ?? []).map(segment => String(segment.value ?? ''))
-			];
+	/**
+	 * Resolves a reference so that a fault in one of its steps is reported where that step is written, from its dot to
+	 * its end, as Terragrunt reports it.
+	 *
+	 * @param node the reference.
+	 * @param scope the scope of the file it is written in.
+	 * @param resolve resolves it.
+	 * @returns its value.
+	 */
+	private async atReferenceStep(node: TNode, scope: Scope, resolve: () => Promise<RuntimeValue<ValueType>>): Promise<RuntimeValue<ValueType>> {
+		try {
+			return await resolve();
+		} catch (error) {
+			if (!(error instanceof ReferenceStepError)) throw error;
+			const stepNode = referenceSteps(node)[error.step]?.node;
+			const range = stepNode ? nodeRange(stepNode) : undefined;
+			if (!range) throw new Error(error.message, { cause: error });
+			const start = { line: range.start.line, character: Math.max(0, range.start.character - 1) };
+			throw new LocatedEvaluationError(error.message, scope.filePath, { start, end: range.end }, { cause: error });
 		}
-		const parts: string[] = [];
-		let hasNamespace = false;
-		for (const child of node.children ?? []) {
-			if (child.type === 'namespace') {
-				parts.push(String(child.value ?? ''));
-				hasNamespace = true;
-			}
+	}
+
+	/**
+	 * Indexes a collection so that a fault is reported over the brackets, from `[` to `]`, as Terragrunt reports it.
+	 *
+	 * @param node the index expression.
+	 * @param scope the scope of the file it is written in.
+	 * @param index indexes the collection.
+	 * @returns the element.
+	 */
+	private atIndex(node: TNode, scope: Scope, index: () => RuntimeValue<ValueType>): RuntimeValue<ValueType> {
+		try {
+			return index();
+		} catch (error) {
+			const key = node.children?.[1] ? nodeRange(node.children[1]) : undefined;
+			const brackets = key ? bracketsAround(scope.content, key) : undefined;
+			if (!(error instanceof Error) || isDefect(error) || error instanceof UnresolvedRenderValueError || !brackets) throw error;
+			throw new LocatedEvaluationError(error.message, scope.filePath, brackets, { cause: error });
 		}
-		if (!hasNamespace && node.value !== undefined && node.value !== null) parts.push(String(node.value));
-		for (const child of node.children ?? []) {
-			if (child.type === 'dependency_name' || child.type === 'module_name' || child.type === 'terraform_attribute' || child.type === 'path_attribute') {
-				parts.push(String(child.value ?? ''));
-			} else if (child.type === 'provider') {
-				parts.push(String(child.value ?? ''));
-			} else if (child.type === 'access_chain') {
-				for (const segment of child.children ?? []) parts.push(String(segment.value ?? ''));
-			}
-		}
-		return parts;
 	}
 
 	private async evalObject(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
-		type Entry = { key: string; value: RuntimeValue<ValueType>; inherited: boolean };
+		type Entry = { key: string; value: RuntimeValue<ValueType>; inherited: boolean; keyNode?: TNode };
+		const readKey = node.uniqueKeys ? jsonObjectKey : objectKey;
 		const members = await this.settleOperands((node.children ?? []).flatMap((child): (() => Promise<Entry[]>)[] => {
 			if (child.type === 'attribute') {
 				return [async () => {
 					const keyNode = child.children?.find(c => c.type === 'object_key');
 					const valueNode = child.children?.find(c => c.type !== 'attribute_identifier' && c.type !== 'object_key');
-					if (!keyNode) return [{ key: String(child.value), value: await this.evalElement(valueNode, scope), inherited: false }];
+					if (!keyNode) return [{ key: String(child.value), value: await this.evalElement(valueNode, scope), inherited: false, keyNode: child.children?.[0] }];
 					const [key, value] = await this.settleOperands([
 						() => this.evalNode(keyNode.children?.[0], scope),
 						() => this.evalElement(valueNode, scope)
 					]);
-					return [{ key: coerceToString(computable(key)), value, inherited: false }];
+					const keyValue = computable(key);
+					return [{ key: this.atNode(keyNode.children?.[0], scope, () => readKey(keyValue)), value, inherited: false, keyNode }];
 				}];
 			}
 			if (child.type === 'inheritance') {
@@ -2359,10 +2980,31 @@ export class ConfigEvaluator {
 			return [];
 		}));
 		const map = new Map<string, RuntimeValue<ValueType>>();
-		for (const { key, value, inherited } of members.flat()) {
+		const written = new Map<string, TNode>();
+		for (const { key, value, inherited, keyNode } of members.flat()) {
+			if (node.uniqueKeys && keyNode) this.claimKey(written, key, keyNode, scope);
 			if (!inherited || !map.has(key)) map.set(key, value);
 		}
 		return makeObjectValue(map);
+	}
+
+	/**
+	 * Records where a key of an object in a JSON configuration is written.
+	 *
+	 * @param written the keys recorded so far, each with its node.
+	 * @param key the key.
+	 * @param keyNode the key as it is written.
+	 * @param scope the scope of the file it is written in.
+	 * @throws LocatedEvaluationError in HCL's words when the object has the key already, as two templates may give one.
+	 */
+	private claimKey(written: Map<string, TNode>, key: string, keyNode: TNode, scope: Scope): void {
+		const earlier = written.get(key);
+		this.atNode(keyNode, scope, () => {
+			if (!earlier) return;
+			const at = hclRange(scope.filePath, scope.content, earlier.location!.start.offset, earlier.location!.end.offset);
+			throw new Error(`An attribute named ${JSON.stringify(key)} was already defined at ${at}.`);
+		});
+		written.set(key, keyNode);
 	}
 
 	/**
@@ -2439,14 +3081,12 @@ export class ConfigEvaluator {
 		const [collection, template] = children.slice(variables.length);
 		const marked = computable(await this.evalNode(collection, scope));
 		const collectionValue = unwrapSensitive(marked);
-		const items = this.atNode(collection, scope, () => iterateValue(collectionValue));
+		const items = this.atNode(collection, scope, () => forElements(collectionValue));
 		let rendered = '';
 		let sensitive = marked !== collectionValue;
 		for (const [key, item] of items) {
 			const frame = new Map<string, RuntimeValue<ValueType>>();
-			if (variables.length === 2) {
-				frame.set(String(variables[0].value ?? ''), collectionValue.type === 'array' ? makeNumberValue(CtyNumber.fromInt64(Number(key))) : makeStringValue(key));
-			}
+			if (variables.length === 2) frame.set(String(variables[0].value ?? ''), key);
 			frame.set(String(variables[variables.length - 1].value ?? ''), item);
 			scope.comprehension.push(frame);
 			try {
@@ -2459,6 +3099,33 @@ export class ConfigEvaluator {
 			}
 		}
 		return sensitive ? makeSensitiveValue(makeStringValue(rendered)) : makeStringValue(rendered);
+	}
+
+	/**
+	 * `condition ? whenTrue : whenFalse` as HCL evaluates it: both branches first, then the result's type from theirs,
+	 * then the condition, and the chosen branch converted to that type. A fault in the branch not chosen is dropped.
+	 *
+	 * @param node the ternary expression: its condition and two branches.
+	 * @param scope the scope of the file it is written in.
+	 * @returns the chosen branch's value.
+	 */
+	private async evalConditional(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
+		const [conditionNode, whenTrue, whenFalse] = node.children ?? [];
+		const settle = async (evaluate: () => Promise<RuntimeValue<ValueType>>): Promise<ConditionalBranch> => {
+			try {
+				return { value: await evaluate() };
+			} catch (error) {
+				if (error instanceof Error && isDefect(error)) throw error;
+				return { error };
+			}
+		};
+		const trueBranch = await settle(() => this.evalNode(whenTrue, scope));
+		const falseBranch = await settle(() => this.evalNode(whenFalse, scope));
+		const condition = await settle(async () => computable(await this.evalNode(conditionNode, scope)));
+		return conditionalResult(trueBranch, falseBranch, () => {
+			if ('error' in condition) throw condition.error;
+			return { truth: this.atNode(conditionNode, scope, () => conditionValue(condition.value)), value: condition.value };
+		});
 	}
 
 	private async evalComparison(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
@@ -2503,14 +3170,17 @@ export class ConfigEvaluator {
 		const map = new Map<string, RuntimeValue<ValueType>>();
 		const groups = new Map<string, RuntimeValue<ValueType>[]>();
 		await this.forEachComprehensionElement(node, 2, scope, async ([keyNode, valueNode]) => {
-			const key = comprehensionKey(computable(await this.evalNode(keyNode, scope)));
+			const keyValue = computable(await this.evalNode(keyNode, scope));
+			const key = this.atNode(keyNode, scope, () => forKey(keyValue));
 			const value = await this.evalNode(valueNode, scope);
 			if (grouping) {
 				const group = groups.get(key) ?? [];
 				group.push(value);
 				groups.set(key, group);
 			} else {
-				if (map.has(key)) throw new Error(`Duplicate key "${key}" in a for expression; use "..." to group values by key`);
+				if (map.has(key)) {
+					throw new Error(`Two different items produced the key "${key}" in this 'for' expression. If duplicates are expected, use the ellipsis (...) after the value expression to enable grouping by key.`);
+				}
 				map.set(key, value);
 			}
 		});
@@ -2541,18 +3211,16 @@ export class ConfigEvaluator {
 		const body = rest.slice(0, bodyLength);
 		const condition = rest[bodyLength];
 		const collectionValue = await this.evalNode(collection, scope);
-		for (const [key, item] of iterateValue(collectionValue)) {
+		for (const [key, item] of this.atNode(collection, scope, () => forElements(unwrapSensitive(collectionValue)))) {
 			const frame = new Map<string, RuntimeValue<ValueType>>();
-			if (variables.length === 2) {
-				frame.set(
-					String(variables[0].value ?? ''),
-					collectionValue.type === 'array' ? makeNumberValue(CtyNumber.fromInt64(Number(key))) : makeStringValue(key)
-				);
-			}
+			if (variables.length === 2) frame.set(String(variables[0].value ?? ''), key);
 			frame.set(String(variables[variables.length - 1].value ?? ''), item);
 			scope.comprehension.push(frame);
 			try {
-				if (condition && !comprehensionCondition(computable(await this.evalNode(condition, scope)))) continue;
+				if (condition) {
+					const conditionValue = computable(await this.evalNode(condition, scope));
+					if (!this.atNode(condition, scope, () => forCondition(conditionValue))) continue;
+				}
 				await each(body);
 			} finally {
 				scope.comprehension.pop();
@@ -2563,10 +3231,8 @@ export class ConfigEvaluator {
 	private async evalSplat(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
 		const base = selectable(await this.evalPartial(node.children?.[0], scope));
 		const attribute = node.children?.[1] ? String(node.children[1].value ?? '') : null;
-		if (base.type !== 'array') throw new Error('Splat requires a list');
-		const items = base.value as RuntimeValue<ValueType>[];
-		if (attribute === null) return makeArrayValue(items);
-		return makeArrayValue(items.map(item => this.getAttribute(item, attribute)));
+		if (attribute === null) return splatResult(base, element => element, type => type);
+		return splatResult(base, element => attributeValue(selectable(element), attribute), type => attributeType(type, attribute));
 	}
 
 	private async evalFunctionCall(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
@@ -2586,7 +3252,7 @@ export class ConfigEvaluator {
 		const definition = this.schema.getFunctionDefinition(name);
 		if (!definition) throw new Error(`Unknown function "${name}"`);
 		const args = await this.callArguments(node, scope);
-		checkArgumentCount(name, definition.arity, args.length);
+		checkArgumentCount(name, definition.signature, args.length);
 
 		if (name === 'can') {
 			try {
@@ -2615,13 +3281,26 @@ export class ConfigEvaluator {
 		if (name === 'deep_merge' && !this.options.experiments?.includes('deep-merge')) {
 			throw new Error('deep_merge requires the deep-merge experiment to be enabled');
 		}
+		return this.callBuiltin(name, definition, functionArguments(name, await this.evalCallArguments(args, scope)), scope);
+	}
+
+	/**
+	 * Calls a function Terragrunt defines, its arguments counted already: each converted to its parameter's type, a
+	 * null or sensitive argument handled as go-cty handles one for that parameter, as HCL and go-cty call a function.
+	 *
+	 * @param name the function.
+	 * @param definition its definition, with its go-cty parameters.
+	 * @param args its evaluated arguments.
+	 * @param scope the scope of the file the call is written in.
+	 * @returns the function's result, sensitive when an argument it does not take marked was.
+	 */
+	private async callBuiltin(name: string, definition: BuiltinFunctionDefinition, args: RuntimeValue<ValueType>[], scope: Scope): Promise<RuntimeValue<ValueType>> {
 		if (!this.schema.getFunctionRegistry().hasFunction(name)) {
 			throw new Error(`Function "${name}" has no evaluator`);
 		}
-
-		const evaluatedArgs = functionArguments(name, await this.evalCallArguments(args, scope));
+		const prepared = prepareArguments(definition.signature, args);
 		const context = await this.makeContext(scope);
-		return this.schema.getFunctionRegistry().evaluateFunction(name, evaluatedArgs, context);
+		return markResult(await this.schema.getFunctionRegistry().evaluateFunction(name, prepared.args, context), prepared.marked);
 	}
 
 	/**
@@ -2964,54 +3643,6 @@ function makeRootScope(filePath: string, content: string, workspaceRoot = path.d
 }
 
 /**
- * The elements of a for expression's collection, in the order HCL visits them: a list by index, an object by key in
- * the order of their bytes, as `keys` and `values` give them.
- *
- * @throws Error when the collection is null or is not a collection, in HCL's words.
- */
-function iterateValue(value: RuntimeValue<ValueType>): Array<[string, RuntimeValue<ValueType>]> {
-	const items: Array<[string, RuntimeValue<ValueType>]> = [];
-	if (value.type === 'array') {
-		(value.value as RuntimeValue<ValueType>[]).forEach((item, index) => items.push([String(index), item]));
-	} else if (value.type === 'object' || value.type === 'block') {
-		const map = value.value as Map<string, RuntimeValue<ValueType>>;
-		for (const key of [...map.keys()].sort(compareStrings)) items.push([key, map.get(key)!]);
-	} else if (value.type === 'null') {
-		throw new Error('A null value cannot be used as the collection in a \'for\' expression.');
-	} else {
-		const type = value.type === 'boolean' ? 'bool' : value.type;
-		throw new Error(`A value of type ${type} cannot be used as the collection in a 'for' expression.`);
-	}
-	return items;
-}
-
-/**
- * Whether a for expression keeps an element, from its `if` clause: a bool, or a string HCL converts to one.
- *
- * @throws Error when the clause is null or does not convert to a bool, as HCL refuses it.
- */
-function comprehensionCondition(value: RuntimeValue<ValueType>): boolean {
-	if (value.type === 'null') throw new Error('The "if" clause of a for expression must not be null');
-	try {
-		return convertToBool(value) as boolean;
-	} catch {
-		const shown = value.type === 'string' ? ` ${JSON.stringify(value.value)}` : '';
-		throw new Error(`The "if" clause of a for expression must be a bool, got ${value.type}${shown}`);
-	}
-}
-
-/**
- * The key a map for expression produces for an element: a string, or a number or bool HCL converts to one.
- *
- * @throws Error when the key is null or a collection, as HCL refuses it.
- */
-function comprehensionKey(value: RuntimeValue<ValueType>): string {
-	if (value.type === 'string' || value.type === 'number' || value.type === 'boolean') return coerceToString(value);
-	if (value.type === 'null') throw new Error('The key of a for expression must not be null');
-	throw new Error(`The key of a for expression must be a string, got ${value.type}`);
-}
-
-/**
  * The value of a number literal, read from its text as HCL reads it with go-cty's ParseNumberVal.
  *
  * @throws Error in HCL's words when the text is not a number go-cty can read, and in Terragrunt's when its magnitude is
@@ -3059,35 +3690,102 @@ function checkInputNumbers(inputs: Map<string, RuntimeValue<ValueType>>): void {
 	if (infinite) throw new Error('failed to serialize value: cannot serialize infinity as JSON');
 }
 
-/**
- * A file's `dependency` blocks by label. Two blocks with one label in a file are refused, as Terragrunt refuses them,
- * rather than one silently shadowing the other.
- */
-function dependencyBlocks(scope: Scope): Map<string, TNode> {
-	const blocks = new Map<string, TNode>();
-	for (const block of scope.blocks) {
-		if (block.value !== 'dependency') continue;
-		const label = (block.children ?? []).find(child => child.type === 'parameter');
-		if (!label) throw new Error(`A dependency block in ${scope.filePath} has no name`);
-		const name = String(label.value);
-		if (blocks.has(name)) throw new Error(`dependency "${name}" is declared more than once in ${scope.filePath}`);
-		blocks.set(name, block);
-	}
-	return blocks;
+/** Whether an expression calls a function anywhere in it, which HCL cannot evaluate without a context. */
+function callsFunction(node: TNode): boolean {
+	return node.type === 'function_call' || (node.children ?? []).some(callsFunction);
 }
 
-/** One `dependency` block as a declaration, its attributes paired with the scope they are written in. */
-function dependencyDeclaration(block: TNode, scope: Scope): DependencyDeclaration {
-	const attribute = (name: string): DependencyAttribute | undefined => {
-		const child = (block.children ?? []).find(entry => entry.type === 'attribute' && String(entry.value) === name);
+/**
+ * The source of an expression as HCL's range of it covers it: with the parentheses around it, which the parser leaves
+ * out of its nodes, and those its own range cuts through.
+ *
+ * @param node the expression, written where its context never puts a parenthesis of its own beside it: an attribute's
+ *   value, an element, an interpolation.
+ * @param content the text of the file it is written in.
+ */
+function expressionSource(node: TNode, content: string): string {
+	let start = node.location!.start.offset;
+	let end = node.location!.end.offset;
+	const before = (offset: number): number => {
+		let at = offset - 1;
+		while (at >= 0 && /\s/.test(content[at])) at--;
+		return at;
+	};
+	const after = (offset: number): number => {
+		let at = offset;
+		while (at < content.length && /\s/.test(content[at])) at++;
+		return at;
+	};
+	for (;;) {
+		let depth = 0;
+		let lowest = 0;
+		for (const token of scanHclTokens(content.slice(start, end))) {
+			if (token.type === 'OParen') depth++;
+			else if (token.type === 'CParen') lowest = Math.min(lowest, --depth);
+		}
+		if (lowest < 0) {
+			start = before(start);
+			continue;
+		}
+		if (depth > 0) {
+			end = after(end) + 1;
+			continue;
+		}
+		const open = before(start);
+		const close = after(end);
+		if (content[open] !== '(' || content[close] !== ')') return content.slice(start, end);
+		start = open;
+		end = close + 1;
+	}
+}
+
+/** Text written as an HCL template's literal, every sequence that would open a template escaped. */
+function escapeTemplateMarkers(text: string): string {
+	// A replacer, since a replacement string reads `$$` as one `$`.
+	return text.replaceAll('${', () => '$${').replaceAll('%{', () => '%%{');
+}
+
+/**
+ * Refuses a labelled `dependency` block of a file that nests a misspelling of `expansion`, as Terragrunt's
+ * ValidateExpansionSpelling does before it reads the file, since the block would otherwise run without its iteration.
+ *
+ * @throws Error naming the block, the file and the misspelled name.
+ */
+function assertExpansionSpelling(scope: Scope): void {
+	for (const block of scope.blocks) {
+		if (block.value !== 'dependency') continue;
+		const labels = (block.children ?? []).filter(child => child.type === 'parameter');
+		if (labels.length !== 1) continue;
+		const nested = (block.children ?? []).filter(child => child.type === 'block').map(child => String(child.value));
+		const name = misspelledExpansionBlock(nested);
+		if (name !== undefined) throw new Error(misspelledExpansionBlockMessage('dependency', String(labels[0].value), scope.filePath, name));
+	}
+}
+
+/**
+ * One `dependency` block, or one element of an expanded block, as a declaration, its attributes paired with the scope
+ * they are evaluated in.
+ *
+ * @param block the block.
+ * @param name its label.
+ * @param key the element's key; undefined for a block that was not expanded.
+ * @param scope the scope of the file it is written in, reading the element's `each` or `count` for an element.
+ */
+function dependencyDeclaration(block: TNode, name: string, key: InstanceKey | undefined, scope: Scope): DependencyDeclaration {
+	const attribute = (attributeName: string): DependencyAttribute | undefined => {
+		const child = (block.children ?? []).find(entry => entry.type === 'attribute' && String(entry.value) === attributeName);
 		const node = child?.children?.find(entry => entry.type !== 'attribute_identifier');
 		return node ? { node, scope } : undefined;
 	};
 	const mockOutputs = attribute('mock_outputs');
 	const allowed = attribute('mock_outputs_allowed_terraform_commands');
 	return {
+		name,
+		...(key !== undefined ? { key } : {}),
 		declaredIn: scope.filePath,
 		configPath: attribute('config_path'),
+		enabled: attribute('enabled'),
+		skipOutputs: attribute('skip_outputs'),
 		mockOutputs: mockOutputs ? [mockOutputs] : [],
 		mockOutputsAllowedTerraformCommands: allowed ? [allowed] : []
 	};
@@ -3183,6 +3881,11 @@ function configurationScopes(scope: Scope): Scope[] {
 	];
 }
 
+/** The name of the local each of a file's local expressions is bound to, by the expression's node. */
+function localsByExpression(scope: Scope): Map<TNode, string> {
+	return new Map([...scope.locals].map(([name, node]) => [node, name]));
+}
+
 function isObjectValue(value: RuntimeValue<ValueType>): boolean {
 	return value.type === 'object' || value.type === 'block';
 }
@@ -3236,7 +3939,7 @@ function computable(value: RuntimeValue<ValueType>): RuntimeValue<ValueType> {
  * @returns the placeholder.
  */
 function unresolvedPlaceholder(error: UnresolvedRenderValueError): RuntimeValue<ValueType> {
-	return { ...makeNullValue(), unresolved: error };
+	return { ...makeNullValue(ctyDynamic), unresolved: error };
 }
 
 /**
@@ -3246,8 +3949,10 @@ function unresolvedPlaceholder(error: UnresolvedRenderValueError): RuntimeValue<
  * @returns why the placeholder's value cannot be known, or undefined when the value holds none.
  */
 function firstUnresolved(value: RuntimeValue<ValueType>): Error | undefined {
-	if (value.unresolved) return value.unresolved;
-	const inner = value.value;
+	// A placeholder selected by a sensitive key is wrapped as sensitive.
+	const plain = unwrapSensitive(value);
+	if (plain.unresolved) return plain.unresolved;
+	const inner = plain.value;
 	const items = Array.isArray(inner) ? inner : inner instanceof Map ? inner.values() : [];
 	for (const item of items) {
 		const found = firstUnresolved(item);
@@ -3273,13 +3978,13 @@ function wholeValue(value: RuntimeValue<ValueType>): RuntimeValue<ValueType> {
  * A value about to be selected from by attribute, key or index.
  *
  * @param value the value.
- * @returns the value with any sensitive wrapper removed.
+ * @returns the value, its sensitivity kept for what is selected from it.
  * @throws why its value cannot be known, when it is a placeholder: its shape is not known either.
  */
 function selectable(value: RuntimeValue<ValueType>): RuntimeValue<ValueType> {
-	const current = unwrapSensitive(value);
-	if (current.unresolved) throw current.unresolved;
-	return current;
+	const { unresolved } = unwrapSensitive(value);
+	if (unresolved) throw unresolved;
+	return value;
 }
 
 /**
@@ -3298,19 +4003,20 @@ type CallArgument = { expression: TNode } | { value: RuntimeValue<ValueType> };
  * Refuses a call whose argument count go-cty's parameters do not allow, as HCL does before it evaluates any argument.
  *
  * @param name the function.
- * @param arity its go-cty parameters.
+ * @param signature its go-cty parameters.
  * @param count the call's arguments, an expanded final argument counted as its elements.
  * @throws when there are fewer arguments than parameters, or more and no variadic parameter takes them.
  */
-function checkArgumentCount(name: string, arity: FunctionArity, count: number): void {
-	if (count < arity.params.length) {
+function checkArgumentCount(name: string, signature: FunctionSignature, count: number): void {
+	const { params, varParam } = signature;
+	if (count < params.length) {
 		throw new Error(
-			`Not enough function arguments; Function "${name}" expects${arity.variadic ? ' at least' : ''} ${arity.params.length} argument(s). `
-			+ `Missing value for "${arity.params[count]}".`
+			`Not enough function arguments; Function "${name}" expects${varParam ? ' at least' : ''} ${params.length} argument(s). `
+			+ `Missing value for "${params[count].name}".`
 		);
 	}
-	if (!arity.variadic && count > arity.params.length) {
-		throw new Error(`Too many function arguments; Function "${name}" expects only ${arity.params.length} argument(s).`);
+	if (!varParam && count > params.length) {
+		throw new Error(`Too many function arguments; Function "${name}" expects only ${params.length} argument(s).`);
 	}
 }
 
@@ -3325,12 +4031,21 @@ function functionArguments(name: string, args: RuntimeValue<ValueType>[]): Runti
 	return args.map(computable);
 }
 
+/**
+ * A value as Terragrunt carries it through JSON, as it does an included file's locals and inputs: its lists, sets and
+ * maps become tuples and objects, and its sensitivity is dropped. A value sops left encrypted stays as it was read.
+ */
+function throughJsonValue(value: RuntimeValue<ValueType>): RuntimeValue<ValueType> {
+	if (holdsEncrypted(value)) return value;
+	return partialAsCty(value);
+}
+
 /** What stands in for a value sops stored encrypted wherever a plain form of it is shown. */
 export const ENCRYPTED_VALUE = '(encrypted)';
 
 /**
  * A value in plain JavaScript: strings, booleans, null, arrays and records, and each number a {@link CtyNumber},
- * which JSON.stringify writes as its exact decimal text.
+ * which JSON.stringify writes as its exact decimal text. A sensitive value is the value it holds.
  */
 export function runtimeValueToPlain(value: RuntimeValue<ValueType>): unknown {
 	switch (value.type) {
@@ -3341,6 +4056,9 @@ export function runtimeValueToPlain(value: RuntimeValue<ValueType>): unknown {
 			return value.value;
 		case 'null':
 			return null;
+		case 'sensitive' as ValueType:
+			// Sensitivity marks how a value is shown, not what it is: Terragrunt unmarks what it decodes and renders.
+			return runtimeValueToPlain(value.value as RuntimeValue<ValueType>);
 		case 'array':
 			return (value.value as RuntimeValue<ValueType>[]).map(runtimeValueToPlain);
 		case 'object':
@@ -3354,6 +4072,19 @@ export function runtimeValueToPlain(value: RuntimeValue<ValueType>): unknown {
 		default:
 			return null;
 	}
+}
+
+/**
+ * Locals or inputs as {@link terragruntConfigAsCty} carries them, unmarked and through JSON, with each placeholder for
+ * a value that cannot be known yet left where it stands.
+ */
+function partialAsCty(value: RuntimeValue<ValueType>): RuntimeValue<ValueType> {
+	if (firstUnresolved(value) === undefined) return convertToRuntimeValue(throughJson(runtimeValueToPlain(value)));
+	const unmarked = unwrapSensitive(value);
+	if (unmarked.unresolved) return unmarked;
+	if (unmarked.type === 'array') return makeArrayValue((unmarked.value as RuntimeValue<ValueType>[]).map(partialAsCty));
+	const entries = unmarked.value as Map<string, RuntimeValue<ValueType>>;
+	return makeObjectValue(new Map([...entries].map(([key, entry]) => [key, partialAsCty(entry)])));
 }
 
 async function pathExists(target: string): Promise<boolean> {

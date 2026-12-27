@@ -6,6 +6,7 @@ import path from 'node:path';
 import { ConfigEvaluator } from '../src/Evaluator';
 import { makeArrayValue, makeSensitiveValue, makeStringValue } from '../src/functions/utils';
 import type { RuntimeValue, ValueType } from '../src/model';
+import { terragruntConfigAsCty } from '../src/terragrunt-config';
 import { jsonText, plainValue } from './plain-values';
 import { ENCRYPTED_SOPS_JSON, ENCRYPTED_SOPS_YAML, withoutSops, withoutSopsKey } from './sops-fixture';
 
@@ -105,7 +106,7 @@ describe('semantic configuration evaluation', () => {
 				process.cwd()
 			);
 			assert.equal(result.valid, false);
-			assert.match(result.error ?? '', /Duplicate key "a"/);
+			assert.equal(result.error, 'Two different items produced the key "a" in this \'for\' expression. If duplicates are expected, use the ellipsis (...) after the value expression to enable grouping by key.');
 		});
 
 		it('reports a missing attribute of the variable', async () => {
@@ -115,7 +116,7 @@ describe('semantic configuration evaluation', () => {
 				process.cwd()
 			);
 			assert.equal(result.valid, false);
-			assert.match(result.error ?? '', /Missing attribute "b" on "c"/);
+			assert.equal(result.error, 'This object does not have an attribute named "b".');
 		});
 
 		it('visits the keys of an object in lexical order, as HCL does', async () => {
@@ -134,15 +135,15 @@ describe('semantic configuration evaluation', () => {
 		};
 
 		it('rejects a condition that is not a bool', async () => {
-			assert.match(await forError('[for v in [1, 2] : v if v]'), /"if" clause of a for expression must be a bool, got number/);
-			assert.match(await forError('[for v in [1, 2] : v if "yes"]'), /"if" clause of a for expression must be a bool, got string "yes"/);
-			assert.match(await forError('[for v in [1, 2] : v if null]'), /"if" clause of a for expression must not be null/);
+			assert.equal(await forError('[for v in [1, 2] : v if v]'), 'The \'if\' clause value is invalid: bool required, but have number.');
+			assert.equal(await forError('[for v in [1, 2] : v if "yes"]'), 'The \'if\' clause value is invalid: a bool is required.');
+			assert.equal(await forError('[for v in [1, 2] : v if null]'), 'The value of the \'if\' clause must not be null.');
 		});
 
 		it('takes a key that converts to a string, and rejects any other', async () => {
 			assert.deepEqual(await forInputs('{for v in [true, 2] : v => v}'), { true: true, '2': 2 });
-			assert.match(await forError('{for v in [{ n = "x" }] : v => v}'), /key of a for expression must be a string, got object/);
-			assert.match(await forError('{for v in [null] : v => 1}'), /key of a for expression must not be null/);
+			assert.equal(await forError('{for v in [{ n = "x" }] : v => v}'), 'The key expression produced an invalid result: string required, but have object.');
+			assert.equal(await forError('{for v in [null] : v => 1}'), 'Key expression in \'for\' expression must not produce a null value.');
 		});
 
 		it('lets a variable shadow a namespace of the same name', async () => {
@@ -401,10 +402,9 @@ describe('semantic configuration evaluation', () => {
 		it('refuses a collection in a longer template, where its expression is written', async () => {
 			assert.deepEqual(await fault('"a${["b"]}"'), [tuple, 10, 15]);
 			assert.deepEqual(await fault('"a${ { b = 1 } }"'), [object, 11, 20]);
-			// v1.2.2 says "list of string" and "map of string": values keep no list or map type of their own until the
-			// card "values keep cty's collection types" (PVTI_lAHOAHykxc4BqpFPzhKISso) gives them one.
-			assert.deepEqual(await fault('"a${tolist(["b"])}"'), [tuple, 10, 23]);
-			assert.deepEqual(await fault('"a${tomap({ b = "c" })}"'), [object, 10, 28]);
+			assert.deepEqual(await fault('"a${tolist(["b"])}"'), ['Cannot include the given value in a string template: string required, but have list of string.', 10, 23]);
+			assert.deepEqual(await fault('"a${toset(["b"])}"'), ['Cannot include the given value in a string template: string required, but have set of string.', 10, 22]);
+			assert.deepEqual(await fault('"a${tomap({ b = "c" })}"'), ['Cannot include the given value in a string template: string required, but have map of string.', 10, 28]);
 		});
 
 		it('takes a literal a strip marker empties for a part, so the template is no longer one interpolation', async () => {
@@ -436,6 +436,17 @@ describe('semantic configuration evaluation', () => {
 			assert.deepEqual(await raw('"${sensitive(["a"])}"'), makeSensitiveValue(makeArrayValue([makeStringValue('a')])));
 			assert.deepEqual(await raw('"a${sensitive("b")}"'), makeSensitiveValue(makeStringValue('ab')));
 			assert.deepEqual(await raw('"%{ for x in ["a"] }${sensitive(x)}%{ endfor }"'), makeSensitiveValue(makeStringValue('a')));
+		});
+
+		it('keeps what is selected from a sensitive value sensitive', async () => {
+			const raw = async (expression: string) => {
+				const result = await evaluate(`locals {\n  s = sensitive([{ a = "b" }])\n}\ninputs = {\n  x = ${expression}\n}\n`);
+				assert.equal(result.error, undefined, expression);
+				return (result.inputs!.value as Map<string, RuntimeValue<ValueType>>).get('x');
+			};
+			assert.deepEqual(await raw('local.s[0].a'), makeSensitiveValue(makeStringValue('b')));
+			assert.deepEqual(await raw('local.s.0.a'), makeSensitiveValue(makeStringValue('b')));
+			assert.deepEqual(await raw('local.s[*].a'), makeSensitiveValue(makeArrayValue([makeStringValue('b')])));
 		});
 	});
 
@@ -617,8 +628,8 @@ describe('semantic configuration evaluation', () => {
 
 		it('refuses an index or a size that is not a whole number', async () => {
 			const whole = 'value must be a whole number, between -9223372036854775808 and 9223372036854775807';
-			assert.equal(await failure('slice(["a", "b", "c"], 0.5, 2)'), `invalid start index: ${whole}`);
-			assert.equal(await failure('slice(["a", "b", "c"], 0, 1.5)'), `invalid end index: ${whole}`);
+			assert.equal(await failure('slice(["a", "b", "c"], 0.5, 2)'), `Invalid function argument; Invalid value for "start_index" parameter: invalid start index: ${whole}.`);
+			assert.equal(await failure('slice(["a", "b", "c"], 0, 1.5)'), `Invalid function argument; Invalid value for "end_index" parameter: invalid end index: ${whole}.`);
 			assert.equal(await failure('chunklist(["a", "b"], 1.5)'), `invalid size: ${whole}`);
 			assert.equal(await failure('element(["a", "b"], 1.5)'), `invalid index: ${whole}`);
 			assert.deepEqual(await render('slice(["a", "b", "c"], 1, 3)'), ['b', 'c']);
@@ -647,12 +658,12 @@ describe('semantic configuration evaluation', () => {
 			{
 				message: 'Undefined local value "missing"',
 				filePath: configPath,
-				range: { start: { line: 4, character: 6 }, end: { line: 4, character: 19 } }
+				range: { start: { line: 4, character: 11 }, end: { line: 4, character: 19 } }
 			},
 			{
-				message: 'Missing attribute "z" on "a"',
+				message: 'This object does not have an attribute named "z".',
 				filePath: configPath,
-				range: { start: { line: 5, character: 6 }, end: { line: 5, character: 15 } }
+				range: { start: { line: 5, character: 13 }, end: { line: 5, character: 15 } }
 			}
 		]);
 	});
@@ -672,9 +683,9 @@ describe('semantic configuration evaluation', () => {
 		const result = await evaluator.evaluateUnit(configPath, content, process.cwd());
 		assert.deepEqual(result.problems, [
 			{
-				message: 'Missing attribute "z" on "a"',
+				message: 'This object does not have an attribute named "z".',
 				filePath: configPath,
-				range: { start: { line: 2, character: 6 }, end: { line: 2, character: 15 } }
+				range: { start: { line: 2, character: 13 }, end: { line: 2, character: 15 } }
 			}
 		]);
 	});
@@ -724,7 +735,7 @@ describe('semantic configuration evaluation', () => {
 				{
 					message: 'Undefined local value "missing"',
 					filePath: rootPath,
-					range: { start: { line: 1, character: 6 }, end: { line: 1, character: 19 } }
+					range: { start: { line: 1, character: 11 }, end: { line: 1, character: 19 } }
 				}
 			]);
 		} finally {
@@ -916,7 +927,7 @@ describe('semantic configuration evaluation', () => {
 				{
 					message: 'Undefined local value "absent"',
 					filePath: unitPath,
-					range: { start: { line: 7, character: 6 }, end: { line: 7, character: 18 } }
+					range: { start: { line: 7, character: 11 }, end: { line: 7, character: 18 } }
 				}
 			]);
 		} finally {
@@ -1116,9 +1127,7 @@ describe('semantic configuration evaluation', () => {
 			].join('\n');
 			await fs.writeFile(unitPath, unit);
 
-			const rendered = plainValue(
-				await evaluator.evaluateRenderedConfig(unitPath, unit, unitDir)
-			) as Record<string, unknown>;
+			const rendered = terragruntConfigAsCty(await evaluator.evaluateRenderedConfig(unitPath, unit, unitDir));
 			const generate = rendered.generate as Record<string, Record<string, unknown>>;
 			assert.ok(generate.provider, 'the included block is part of what the unit renders');
 			assert.equal(generate.provider.path, 'provider.tf');
@@ -1200,6 +1209,48 @@ describe('semantic configuration evaluation', () => {
 		const result = await evaluator.evaluateUnit(configPath, content, process.cwd());
 		assert.equal(result.error, undefined);
 		assert.deepEqual(plainValue(result.inputs!), { plain: 'a\nb\n', flush: 'a\nb\n', empty: '' });
+	});
+
+	// What Terragrunt v1.2.2 renders for the same heredocs: `<<-` takes off the least white space any line starts
+	// with, not all of it, so what is indented within the heredoc stays indented.
+	it('takes the common indentation off a <<- heredoc', async () => {
+		const content = [
+			'inputs = {',
+			'  nested = <<-EOT',
+			'    provider "aws" {',
+			'      region = "us-east-1"',
+			'    }',
+			'  EOT',
+			'  blank = <<-EOT',
+			'      a',
+			'  ',
+			'',
+			'    b',
+			'  EOT',
+			'  sequence = <<-EOT',
+			'    a',
+			'${"x"}',
+			'    b',
+			'  EOT',
+			'  inner = <<-EOT',
+			'    a ${"x"}  c',
+			'      b',
+			'  EOT',
+			'  tabs = <<-EOT',
+			'\t\ta',
+			'\tb',
+			'  EOT',
+			'}'
+		].join('\n');
+		const result = await evaluator.evaluateUnit(configPath, content, process.cwd());
+		assert.equal(result.error, undefined);
+		assert.deepEqual(plainValue(result.inputs!), {
+			nested: 'provider "aws" {\n  region = "us-east-1"\n}\n',
+			blank: '  a\n  \n\nb\n',
+			sequence: '    a\nx\n    b\n',
+			inner: 'a x  c\n  b\n',
+			tabs: '\ta\nb\n'
+		});
 	});
 
 	it('reduces the template escapes the way Terragrunt does', async () => {
@@ -1289,9 +1340,7 @@ describe('semantic configuration evaluation', () => {
 			const unit = 'include "root" {\n  path = find_in_parent_folders("terragrunt.hcl")\n}\n';
 			await fs.writeFile(unitPath, unit);
 
-			const rendered = plainValue(
-				await evaluator.evaluateRenderedConfig(unitPath, unit, unitDir)
-			) as Record<string, unknown>;
+			const rendered = terragruntConfigAsCty(await evaluator.evaluateRenderedConfig(unitPath, unit, unitDir));
 			const generate = rendered.generate as Record<string, Record<string, unknown>>;
 			assert.equal(
 				generate.g.contents,
@@ -1905,7 +1954,35 @@ describe('semantic configuration evaluation', () => {
 
 				const missing = await evaluateWithoutKey(root, [`locals { secrets = ${secrets} }`, `inputs = { missing = ${read}.rules.nope }`].join('\n'));
 				assert.equal(missing.unresolved, undefined, missing.error);
-				assert.match(missing.error ?? '', /Missing attribute "nope"/);
+				assert.match(missing.error ?? '', /This object does not have an attribute named "nope"\./);
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		});
+
+		it('gives a local holding a value computed from it no span and no hovered value, and the values beside it theirs', async () => {
+			const fs = await import('node:fs/promises');
+			const root = await sopsWorkspace();
+			try {
+				const unitPath = path.join(root, 'terragrunt.hcl');
+				const unit = [
+					'locals {',
+					`  secrets = ${secrets}`,
+					'  rules   = { private = ["open", "token ${local.secrets.token}"], public = upper("open") }',
+					'}',
+					'inputs = { public = local.rules.public }',
+					''
+				].join('\n');
+				await fs.writeFile(unitPath, unit);
+				const spans = await withoutSopsKey(() => encryptedReader().evaluatedSpans(unitPath, unit, root));
+				const texts = spans.map(span => unit.slice(span.start, span.end));
+				assert.ok(!texts.includes('rules'), texts.join(' | '));
+				assert.ok(!texts.some(text => text.startsWith('{ private')), texts.join(' | '));
+				const beside = spans.find(span => unit.slice(span.start, span.end) === 'upper("open")');
+				assert.equal(beside && plainValue(beside.value), 'OPEN');
+				// On the name `rules`, which is the local's own expression's value.
+				const hovered = await withoutSopsKey(() => encryptedReader().evaluateAtPosition(unitPath, unit, root, { line: 2, character: 3 }));
+				assert.equal(hovered, undefined);
 			} finally {
 				await fs.rm(root, { recursive: true, force: true });
 			}
@@ -1918,12 +1995,14 @@ describe('semantic configuration evaluation', () => {
 				const unit = [
 					`locals { secrets = ${secrets} }`,
 					'generate "secret" {',
-					'  path     = "secret.txt"',
-					'  contents = local.secrets.token',
+					'  path      = "secret.txt"',
+					'  if_exists = "overwrite"',
+					'  contents  = local.secrets.token',
 					'}',
 					'generate "plain" {',
-					'  path     = "plain.txt"',
-					'  contents = "plain"',
+					'  path      = "plain.txt"',
+					'  if_exists = "overwrite"',
+					'  contents  = "plain"',
 					'}',
 					'remote_state {',
 					'  backend = "s3"',
@@ -1935,10 +2014,11 @@ describe('semantic configuration evaluation', () => {
 				await fs.writeFile(unitPath, unit);
 				const reader = encryptedReader(true);
 				const rendered = await withoutSopsKey(() => reader.evaluateRenderedConfig(unitPath, unit, root));
-				const plain = plainValue(rendered) as Record<string, unknown>;
-				assert.deepEqual(plain.generate, { secret: { path: 'secret.txt' }, plain: { path: 'plain.txt', contents: 'plain' } });
-				assert.equal(Object.prototype.hasOwnProperty.call(plain, 'remote_state'), false, JSON.stringify(plain.remote_state));
-				assert.deepEqual(reader.unresolvedRenderFields().map(issue => issue.field).sort(), ['generate.secret.contents', 'remote_state']);
+				// A block whose required attribute cannot be known is left out whole, not written with a value nobody gave.
+				assert.deepEqual([...rendered.generate.keys()], ['plain']);
+				assert.equal(rendered.generate.get('plain')?.contents, 'plain');
+				assert.equal(rendered.remoteState, undefined);
+				assert.deepEqual(reader.unresolvedRenderFields().map(issue => issue.field).sort(), ['generate.secret.contents', 'remote_state.config']);
 			} finally {
 				await fs.rm(root, { recursive: true, force: true });
 			}

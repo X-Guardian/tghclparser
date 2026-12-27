@@ -11,9 +11,12 @@ import { URI } from 'vscode-uri';
 import { DiagnosticSeverity } from 'vscode-languageserver';
 
 import { CtyNumber } from './cty-number';
+import { unmarshalType, unmarshalValue } from './cty-json';
 import { ConfigEvaluator, LocatedEvaluationError, UnresolvedDependencyOutputError, runtimeValueToPlain } from './Evaluator';
-import type { DependencyRequest, EvaluationProblem } from './Evaluator';
-import { compareStrings, convertToRuntimeValue, makeObjectValue, parseJsonDocument } from './functions/utils';
+import type { DependencyRequest, EvaluationProblem, RunSettings } from './Evaluator';
+import { goParseDuration, goParseInt } from './go-parse';
+import { orderedCliArgs, singleDashFlag } from './iacargs';
+import { compareStrings, makeObjectValue, parseJsonDocument } from './functions/utils';
 import type { RuntimeValue, ValueType } from './model';
 import type { FunctionDefinition } from './model';
 import { ambientCredentials } from './credentials';
@@ -24,10 +27,13 @@ import { formatHcl } from './hcl-format';
 import { HclSyntaxError } from './hcl-syntax';
 import { ParsedDocument } from './ParsedDocument';
 import { moduleNotLoadedMessage } from './providers/DiagnosticsProvider';
-import { filterFiles, FilterSyntaxError, parseFilter } from './terragrunt-filter';
+import { filterFiles, FilterSyntaxError, parseFilter, parseFilterQueries, pathGlobProblem } from './terragrunt-filter';
 import type { Filter } from './terragrunt-filter';
 import { unifiedDiff } from './unified-diff';
 import { createRegistryResolver } from './registry';
+import { DependencyDirNotFoundError, isDirectory, terragruntConfigAsCty } from './terragrunt-config';
+import type { ErrorHook, Hook, TerragruntConfig } from './terragrunt-config';
+import { terragruntConfigAsHcl } from './terragrunt-config-hcl';
 import { RemoteModuleStore } from './remote-modules';
 import { parseHclSyntax } from './syntax';
 import { automaticVarFiles, varFileNames, varFlags } from './var-files';
@@ -125,15 +131,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof CtyNumber);
 }
 
+/** Checks what a stack or values file written in JSON holds; a unit's configuration is read and evaluated instead. */
 function validateJSONShape(value: unknown, fileName: string): void {
 	if (!isRecord(value)) {
 		throw new Error('JSON configuration must be an object');
 	}
 	if (fileName === 'terragrunt.values.hcl.json') return;
-	const stack = fileName === 'terragrunt.stack.hcl.json';
-	const allowed = stack
-		? new Set(['unit', 'stack', 'include', 'locals', 'feature', 'exclude', 'errors', 'autoinclude'])
-		: new Set(['inputs', 'terraform', 'remote_state', 'generate', 'locals', 'dependency', 'dependencies', 'include', 'catalog', 'engine', 'feature', 'exclude', 'errors', 'download_dir', 'prevent_destroy', 'iam_role', 'iam_assume_role_duration', 'iam_assume_role_session_name', 'iam_web_identity_token', 'terraform_binary', 'terraform_version_constraint', 'terragrunt_version_constraint']);
+	const allowed = new Set(['unit', 'stack', 'include', 'locals', 'feature', 'exclude', 'errors', 'autoinclude']);
 	for (const key of Object.keys(value)) {
 		if (!allowed.has(key)) throw new Error(`Unsupported JSON configuration attribute "${key}"`);
 	}
@@ -155,9 +159,10 @@ function usage(): string {
 		'                         variables of its module, fetching remote modules',
 		'  --strict               With --inputs, fail on inputs the module does',
 		'                         not declare',
-		'  -var=NAME=VALUE        With --inputs, count NAME as passed to every unit',
+		'  -var=NAME=VALUE        With --inputs, count NAME as passed to every unit;',
+		'                         --var=NAME=VALUE is the same',
 		'  -var-file=PATH         With --inputs, count the variables PATH sets as',
-		'                         passed to every unit',
+		'                         passed to every unit; --var-file=PATH is the same',
 		'  --ignore-included-inputs',
 		'                         With --inputs, do not report undeclared inputs',
 		'                         that only an included configuration sets',
@@ -182,7 +187,7 @@ function rootUsage(): string {
 		'',
 		'Configuration commands:',
 		'  hcl validate     Validate Terragrunt HCL files',
-		'  render           Print an evaluated configuration as JSON',
+		'  render           Print an evaluated configuration as HCL or JSON',
 		'  inspect          Print what the language service holds for a configuration as JSON',
 		'  info print       Print evaluation context',
 		'  cache clear      Delete the fetched remote modules from the per-user cache',
@@ -216,14 +221,27 @@ function executionUsage(): string {
 
 function renderUsage(): string {
 	return [
-		'Usage: tghclp render (--json | --format=json) [options]',
+		'Usage: tghclp render [options] [arguments] [-- arguments]',
+		'',
+		'Prints a unit\'s configuration with its includes, locals and functions resolved, as HCL unless JSON is asked',
+		'for. The global options are taken after the command too, and so are those of `terragrunt run`, each with its',
+		'TG_ environment variable. The arguments that are not options, and those after --, go to',
+		'get_terraform_cli_args() after render, in the order Terragrunt gives OpenTofu its arguments.',
 		'',
 		'Options:',
-		'  --json                Print the rendered configuration as JSON',
-		'  --format=json        Equivalent to --json (also accepts --format json)',
-		'  --working-dir <path>  Directory containing the configuration (default: current directory)',
-		'  --config <file>       Configuration filename (default: terragrunt.hcl)',
-		'  --help                Show this help'
+		'  --format <hcl|json>      The output format (default: hcl)',
+		'  --json                   Print the configuration as JSON; equivalent to --format=json, and wins over',
+		'                           --format=hcl',
+		'  --working-dir <path>     Directory containing the configuration (default: current directory)',
+		'  --config <file>          Configuration filename (default: terragrunt.hcl.json when present, else',
+		'                           terragrunt.hcl)',
+		'  --source <url>           What get_terragrunt_source_cli_flag() answers',
+		'  --tf-path <path>         The OpenTofu/Terraform executable that reads dependency outputs (default: tofu',
+		'                           on PATH, otherwise terraform)',
+		'  --no-dependency-outputs  Read no dependency outputs: a dependency gives its mock outputs, if any',
+		'  --filters-file <file>    The filter file read and checked before rendering (default: .terragrunt-filters)',
+		'  --no-filters-file        Read no filter file',
+		'  --help                   Show this help'
 	].join('\n');
 }
 
@@ -910,37 +928,479 @@ function valuedExecutionFlag(argument: string): 'working-dir' | 'tf-path' | unde
 /** Names `terragrunt hcl format` never walks into: its cache, scaffolding templates and generated stacks. */
 const FORMAT_EXCLUDED_NAMES = ['.terragrunt-cache', '.boilerplate', '.terragrunt-stack'];
 
-/** The flags of `terragrunt hcl format` that take a value, and whether each may be given more than once. */
-const FORMAT_VALUE_FLAGS: Record<string, 'once' | 'many'> = {
-	'working-dir': 'once', 'file': 'once', 'exclude-dir': 'many', 'filter': 'many', 'filters-file': 'once',
-	'discovery-boundary': 'once', 'parallelism': 'once', 'experiment': 'many', 'log-custom-format': 'once',
-	'log-format': 'once', 'log-level': 'once', 'no-tip': 'many', 'profile-cpu': 'once', 'profile-dir': 'once',
-	'profile-goroutine': 'once', 'profile-mem': 'once', 'strict-control': 'many'
+/**
+ * How a flag that takes a value reads it, as the Terragrunt flag of that type does: once, as text or as an integer that
+ * Terragrunt calls 32-bit or 64-bit, or any number of times, each value on its own or a `KEY=VALUE` entry.
+ */
+type ValueKind = 'string' | 'int' | 'int64' | 'slice' | 'map';
+
+/** The global flags of Terragrunt v1.2.2 that take a value, which every command takes after its name, by kind. */
+const GLOBAL_VALUE_FLAGS: Record<string, ValueKind> = {
+	'working-dir': 'string', 'experiment': 'slice', 'log-custom-format': 'string', 'log-format': 'string', 'log-level': 'string',
+	'no-tip': 'slice', 'profile-cpu': 'string', 'profile-dir': 'string', 'profile-goroutine': 'string', 'profile-mem': 'string',
+	'strict-control': 'slice'
 };
 
-/** Its flags that are switches. */
-const FORMAT_SWITCHES = [
-	'check', 'diff', 'stdin', 'filter-affected', 'filter-allow-destroy', 'no-filters-file', 'queue-ignore-dag-order',
-	'queue-ignore-errors', 'experiment-mode', 'log-disable', 'log-show-abs-paths', 'no-color', 'no-tips',
-	'non-interactive', 'strict-mode', 'help', 'h', 'version', 'v'
+/** Its global flags that are switches. */
+const GLOBAL_SWITCHES = [
+	'experiment-mode', 'log-disable', 'log-show-abs-paths', 'no-color', 'no-tips', 'non-interactive', 'strict-mode',
+	'help', 'version'
 ];
 
+/** The short names of global flags, each read as the flag it stands for. */
+const GLOBAL_ALIASES: Record<string, string> = { h: 'help', v: 'version' };
+
+/** Terragrunt v1.2.2's experiments, and whether each is completed, which setting still accepts with a warning. */
+const EXPERIMENTS: Record<string, 'ongoing' | 'completed'> = {
+	'symlinks': 'ongoing', 'cli-redesign': 'completed', 'stacks': 'completed', 'cas': 'completed', 'report': 'completed',
+	'runner-pool': 'completed', 'auto-provider-cache-dir': 'completed', 'filter-flag': 'completed', 'iac-engine': 'ongoing',
+	'dependency-fetch-output-from-state': 'completed', 'slow-task-reporting': 'ongoing', 'dag-queue-display': 'completed',
+	'stack-dependencies': 'completed', 'catalog-redesign': 'completed', 'mark-many-as-read': 'completed',
+	'azure-backend': 'completed', 'deep-merge': 'ongoing', 'opt-out-auth': 'completed', 'hook-context-env': 'ongoing',
+	'optional-hooks': 'completed', 'profiling': 'completed', 'oci': 'completed', 'version-attribute': 'completed',
+	'otel-logs': 'ongoing', 'catalog-format': 'completed', 'bounded-discovery': 'completed', 'block-iteration': 'completed',
+	'browse-tui': 'ongoing', 'mutable-generate': 'completed', 'optional-dependency-outputs': 'completed', 'tg-login': 'ongoing',
+	'base64gzip-compat': 'ongoing', 'offline-cas': 'ongoing', 'mcp-command': 'ongoing', 'no-dot-terragrunt-cache': 'ongoing',
+	'variables-block': 'ongoing'
+};
+
+/** Terragrunt v1.2.2's strict controls, and whether each is completed, which setting still accepts with a warning. */
+const STRICT_CONTROLS: Record<string, 'active' | 'completed'> = {
+	'deprecated-commands': 'active', 'deprecated-flags': 'active', 'deprecated-env-vars': 'active',
+	'deprecated-configs': 'active', 'skip-dependencies-inputs': 'completed', 'require-explicit-bootstrap': 'completed',
+	'skip-accesslogging-bucket-acl': 'active', 'skip-bucket-root-access': 'active', 'dependency-config-path-file': 'active',
+	'cas-source-inside-stack': 'active', 'cli-redesign': 'active', 'legacy-all': 'completed', 'spin-up': 'completed',
+	'tear-down': 'completed', 'plan-all': 'completed', 'apply-all': 'completed', 'destroy-all': 'completed',
+	'output-all': 'completed', 'validate-all': 'completed', 'terragrunt-prefix-flags': 'completed',
+	'terragrunt-prefix-env-vars': 'active', 'default-commands': 'active', 'legacy-logs': 'active',
+	'root-terragrunt-hcl': 'active', 'bare-include': 'active', 'duplicate-dependency-labels': 'active',
+	'double-star': 'completed', 'dependency-fetch-output-from-state': 'active', 'queue-exclude-external': 'active',
+	'queue-strict-include': 'active', 'units-that-include': 'active', 'disable-command-validation': 'active',
+	'no-destroy-dependencies-check': 'active', 'legacy-internal-tflint': 'active', 'deprecated-hidden-flag': 'active',
+	'disable-dependent-modules': 'active', 'fast-copy': 'active', 'legacy-gcs-public-prefix': 'active',
+	'legacy-base64gzip': 'completed', 'optional-hooks': 'active'
+};
+
 /**
- * The environment variables that set a flag, the current name first. The rest are names Terragrunt has deprecated
- * and still reads, with a warning, unless strict mode forbids them.
+ * The strict controls a command runs with, as Terragrunt enables them: every active one under `--strict-mode`, and
+ * otherwise those `--strict-control` names.
  */
-const FORMAT_ENVIRONMENT: Record<string, string[]> = {
-	'check': ['TG_CHECK', 'TG_HCLFMT_CHECK', 'TERRAGRUNT_CHECK'],
-	'diff': ['TG_DIFF', 'TG_HCLFMT_DIFF', 'TERRAGRUNT_DIFF'],
-	'stdin': ['TG_STDIN', 'TG_HCLFMT_STDIN', 'TERRAGRUNT_HCLFMT_STDIN'],
-	'file': ['TG_FILE', 'TG_HCLFMT_FILE', 'TERRAGRUNT_HCLFMT_FILE'],
-	'exclude-dir': ['TG_EXCLUDE_DIR', 'TG_HCLFMT_EXCLUDE_DIR', 'TERRAGRUNT_HCLFMT_EXCLUDE_DIR'],
-	'working-dir': ['TG_WORKING_DIR'],
-	'filter': ['TG_FILTER'],
-	'filter-affected': ['TG_FILTER_AFFECTED'],
-	'filters-file': ['TG_FILTERS_FILE'],
-	'no-filters-file': ['TG_NO_FILTERS_FILE'],
-	'strict-mode': ['TG_STRICT_MODE']
+function enabledStrictControls(settings: CommandSettings): string[] {
+	if (settings.switchOf('strict-mode')) return Object.keys(STRICT_CONTROLS).filter(name => STRICT_CONTROLS[name] === 'active');
+	return [...new Set(settings.valuesOf('strict-control'))];
+}
+
+/** The tips `--no-tip` can suppress. */
+const TIPS = [
+	'debugging-docs', 'inputs-read-not-tracked', 'missing-dependency-config', 'stack-filter-nested-not-generated',
+	'stack-target-missing-type-stack', 'windows-symlink-warning'
+];
+
+/** The levels `--log-level` takes, in any case. */
+const LOG_LEVELS = ['stderr', 'stdout', 'error', 'warn', 'info', 'debug', 'trace'];
+
+/** The formats `--log-format` takes. */
+const LOG_FORMATS = ['bare', 'pretty', 'json', 'key-value'];
+
+/**
+ * Checks a value of a global flag as Terragrunt does when it sets the flag.
+ *
+ * @param name the flag.
+ * @param value the value.
+ * @returns why the value is refused, or undefined when it is taken.
+ */
+function globalValueProblem(name: string, value: string): string | undefined {
+	switch (name) {
+		case 'log-level':
+			return LOG_LEVELS.some(level => level.toLowerCase() === value.toLowerCase()) ? undefined : `invalid level "${value}", supported levels: ${LOG_LEVELS.join(', ')}`;
+		case 'log-format':
+			return LOG_FORMATS.includes(value) ? undefined : `available values: ${LOG_FORMATS.join(',')}`;
+		case 'experiment':
+			return value in EXPERIMENTS ? undefined : `allowed experiment(s): ${Object.keys(EXPERIMENTS).filter(key => EXPERIMENTS[key] === 'ongoing').sort().join(', ')}`;
+		case 'strict-control':
+			return value in STRICT_CONTROLS ? undefined : `allowed control(s): ${Object.keys(STRICT_CONTROLS).filter(key => STRICT_CONTROLS[key] === 'active').sort().join(', ')}`;
+		case 'no-tip':
+			return TIPS.includes(value) ? undefined : `invalid tip suppression requested for \`--no-tip\`: '${value}'; valid tip(s) for suppression: ${TIPS.join(', ')}`;
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * The environment variables that set each global flag, the current name first. The rest are names Terragrunt has
+ * deprecated and still reads, with a warning, unless a strict control forbids them.
+ */
+const GLOBAL_ENVIRONMENT: Record<string, string[]> = {
+	'working-dir': ['TG_WORKING_DIR', 'TERRAGRUNT_WORKING_DIR'],
+	'log-level': ['TG_LOG_LEVEL', 'TERRAGRUNT_LOG_LEVEL'],
+	'log-disable': ['TG_LOG_DISABLE', 'TERRAGRUNT_LOG_DISABLE'],
+	'log-show-abs-paths': ['TG_LOG_SHOW_ABS_PATHS', 'TERRAGRUNT_LOG_SHOW_ABS_PATHS'],
+	'no-color': ['TG_NO_COLOR', 'TERRAGRUNT_NO_COLOR'],
+	'log-format': ['TG_LOG_FORMAT', 'TERRAGRUNT_LOG_FORMAT', 'TERRAGRUNT_DISABLE_LOG_FORMATTING', 'TERRAGRUNT_JSON_LOG', 'TERRAGRUNT_TF_LOGS_TO_JSON'],
+	'log-custom-format': ['TG_LOG_CUSTOM_FORMAT', 'TERRAGRUNT_LOG_CUSTOM_FORMAT'],
+	'non-interactive': ['TG_NON_INTERACTIVE', 'TERRAGRUNT_NON_INTERACTIVE'],
+	'experiment-mode': ['TG_EXPERIMENT_MODE', 'TERRAGRUNT_EXPERIMENT_MODE'],
+	'experiment': ['TG_EXPERIMENT', 'TERRAGRUNT_EXPERIMENT'],
+	'no-tips': ['TG_NO_TIPS'],
+	'no-tip': ['TG_NO_TIP'],
+	'strict-mode': ['TG_STRICT_MODE', 'TERRAGRUNT_STRICT_MODE'],
+	'strict-control': ['TG_STRICT_CONTROL', 'TERRAGRUNT_STRICT_CONTROL'],
+	'profile-cpu': ['TG_PROFILE_CPU'],
+	'profile-mem': ['TG_PROFILE_MEM'],
+	'profile-goroutine': ['TG_PROFILE_GOROUTINE'],
+	'profile-dir': ['TG_PROFILE_DIR']
+};
+
+/** The deprecated variables that the legacy-logs strict control forbids as well. */
+const LEGACY_LOG_ENVIRONMENT = ['TERRAGRUNT_DISABLE_LOG_FORMATTING', 'TERRAGRUNT_JSON_LOG', 'TERRAGRUNT_TF_LOGS_TO_JSON', 'TERRAGRUNT_INCLUDE_MODULE_PREFIX'];
+
+/**
+ * The global flags whose values each enable something, so that the values in the environment and on the command
+ * line are all taken.
+ */
+const ENABLING_FLAGS = ['experiment', 'strict-control', 'no-tip'];
+
+/** The flags a command was given on its command line, by name, and the arguments that are not flags. */
+interface CommandFlags {
+	values: Map<string, string[]>;
+	switches: Map<string, boolean>;
+	positional: string[];
+}
+
+/** The flags a command takes besides the global ones. */
+interface CommandFlagTable {
+	/** The flags that take a value, by kind. */
+	values: Record<string, ValueKind>;
+	switches: string[];
+	aliases?: Record<string, string>;
+	/**
+	 * The environment variables that set each flag, the current name first, as {@link GLOBAL_ENVIRONMENT}, in the order
+	 * Terragrunt carries out the flags, which is the order their warnings come in.
+	 */
+	environment: Record<string, string[]>;
+	/** Deprecated variables Terragrunt reads without a word, each setting the switch it names to the opposite of its value. */
+	negatedEnvironment?: Record<string, string>;
+	/** Checks of a flag's value made as it is set, beyond what its kind takes, each answering why a value is refused. */
+	checks?: Record<string, (value: string) => string | undefined>;
+	/** How a map flag splits text at a separator, where not at each occurrence of it. */
+	splitters?: Record<string, (text: string, separator: string) => string[]>;
+	/** The deprecated flags, each evaluating the strict control of its name when it is turned on or given a value. */
+	deprecated?: Record<string, { warning: string; error: string }>;
+	/**
+	 * Checks made once every flag is read, as Terragrunt's flag actions make them, each answering why what was asked for
+	 * is refused.
+	 */
+	actions?: Record<string, (settings: CommandSettings) => string | undefined>;
+}
+
+/** What a command was asked for, by its flags and by the environment variables that set them. */
+export interface CommandSettings {
+	/** Whether the flag was set at all, on the command line or in the environment, whatever its value. */
+	given(flag: string): boolean;
+	/** A switch's value: the command line's, else the environment's, else false. */
+	switchOf(flag: string): boolean;
+	/** A flag's values: the command line's, else the environment's; for an enabling flag, both. */
+	valuesOf(flag: string): string[];
+	/** A map flag's entries, from its values, keys and values trimmed and a later entry over an earlier one. */
+	entriesOf(flag: string): Map<string, string>;
+	/** The arguments that are not flags, those after `--` included. */
+	positional: string[];
+}
+
+/** The characters Go's `unicode.IsSpace` accepts, by code point. */
+const GO_SPACE_CODES = [
+	0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+	0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000
+];
+
+/** What Go's `strings.TrimSpace` removes from each end of text. */
+const GO_SPACE = (() => {
+	const space = `[${GO_SPACE_CODES.map(code => String.fromCodePoint(code)).join('')}]+`;
+	return new RegExp(`^${space}|${space}$`, 'gu');
+})();
+
+/**
+ * Splits a map flag's text at a separator, as the flag's splitter does.
+ *
+ * @param flag the flag.
+ * @param text the text.
+ * @param separator `=` between a key and its value, `,` between the entries of a variable.
+ * @param table the command's flags.
+ * @returns the parts.
+ */
+function splitFlagText(flag: string, text: string, separator: string, table: CommandFlagTable): string[] {
+	return table.splitters?.[flag]?.(text, separator) ?? text.split(separator);
+}
+
+/**
+ * Reads a map flag's entry: a key and a value either side of one `=`, each trimmed.
+ *
+ * @returns the key and value, or undefined when the text is not one entry.
+ */
+function flagEntry(flag: string, text: string, table: CommandFlagTable): [string, string] | undefined {
+	const parts = splitFlagText(flag, text, '=', table);
+	return parts.length === 2 ? [parts[0].replace(GO_SPACE, ''), parts[1].replace(GO_SPACE, '')] : undefined;
+}
+
+/**
+ * Checks a value of a flag as Terragrunt does when it sets the flag: what the flag's kind takes, then the flag's own
+ * check.
+ *
+ * @param name the flag.
+ * @param value the value.
+ * @param table the command's flags.
+ * @returns why the value is refused, or undefined when it is taken.
+ */
+function flagValueProblem(name: string, value: string, table: CommandFlagTable): string | undefined {
+	switch (table.values[name] ?? GLOBAL_VALUE_FLAGS[name]) {
+		case 'int':
+			if (goParseInt(value) === undefined) return 'must be 32-bit integer';
+			break;
+		case 'int64':
+			if (goParseInt(value) === undefined) return 'must be 64-bit integer';
+			break;
+		case 'map':
+			if (flagEntry(name, value, table) === undefined) return `invalid key-value pair, expected format KEY=VALUE, got ${value}.`;
+			break;
+	}
+	return globalValueProblem(name, value) ?? table.checks?.[name]?.(value);
+}
+
+/**
+ * How a deprecated variable's warning gives the value the flag took from it, as the flag shows its value: a switch as
+ * true or false, an integer in decimal, a map's entries in order, and a list's values twice over, since Terragrunt reads
+ * a list's variables once for each of the two sets of flags it parses with.
+ *
+ * @param flag the flag.
+ * @param kind the flag's kind, undefined for a switch.
+ * @param values what the variables gave, each checked.
+ * @param table the command's flags.
+ * @returns the value as the warning gives it.
+ */
+function warnedValue(flag: string, kind: ValueKind | undefined, values: string[], table: CommandFlagTable): string {
+	switch (kind) {
+		case undefined:
+			return String(parseSwitch(values[0]));
+		case 'int':
+		case 'int64':
+			return String(goParseInt(values[0]));
+		case 'slice':
+			return [...values, ...values].join(',');
+		case 'map':
+			return [...new Map(values.map(value => flagEntry(flag, value, table)!))].map(([key, value]) => `${key}=${value}`).sort(compareStrings).join(',');
+		default:
+			return values[0];
+	}
+}
+
+/**
+ * Reads a command's flags as Terragrunt's command line does: each argument trimmed and an empty one dropped, then the
+ * command's own flags and the global ones, with one dash or two and a value after `=` or as the next argument; a flag
+ * that takes a value once, or a switch, refused when it is given again; and each value checked as it is set.
+ *
+ * @param argv the arguments after the command's name; `--` ends the flags.
+ * @param table the command's own flags.
+ * @returns what was given.
+ * @throws Error in Terragrunt's words when a flag is not one of the command's or the global ones, lacks its value,
+ *   is given twice where it may be given once, or has a value it cannot take.
+ */
+function readCommandFlags(argv: string[], table: CommandFlagTable): CommandFlags {
+	const valueFlags = { ...GLOBAL_VALUE_FLAGS, ...table.values };
+	const switchNames = [...GLOBAL_SWITCHES, ...table.switches];
+	const aliases = { ...GLOBAL_ALIASES, ...table.aliases };
+	const flags: CommandFlags = { values: new Map(), switches: new Map(), positional: [] };
+	// Terragrunt trims every argument and drops the empty ones before it reads any.
+	const args = argv.map(argument => argument.replace(GO_SPACE, '')).filter(argument => argument !== '');
+	let noColorSeen = false;
+	for (let index = 0; index < args.length; index++) {
+		const argument = args[index];
+		// Terragrunt keeps only the first --no-color, in any spelling, before it reads the flags.
+		if (argument.startsWith('-') && argument.slice(1).replace(/^-/, '').split('=')[0] === 'no-color') {
+			if (noColorSeen) continue;
+			noColorSeen = true;
+		}
+		if (argument === '--') {
+			flags.positional.push(...args.slice(index + 1));
+			break;
+		}
+		if (!argument.startsWith('-') || argument === '-') {
+			flags.positional.push(argument);
+			continue;
+		}
+		if (argument.startsWith('---') || argument.startsWith('-=') || argument.startsWith('--=')) throw new Error(`bad flag syntax: ${argument}`);
+		const body = argument.replace(/^--?/, '');
+		const equals = body.indexOf('=');
+		const written = equals < 0 ? body : body.slice(0, equals);
+		const name = aliases[written] ?? written;
+		const inline = equals < 0 ? undefined : body.slice(equals + 1);
+		if (switchNames.includes(name)) {
+			if (flags.switches.has(name)) {
+				throw new Error(inline === undefined ? `invalid boolean flag ${written}: setting the flag multiple times` : `invalid boolean value "${inline}" for -${written}: setting the flag multiple times`);
+			}
+			const value = inline === undefined ? true : parseSwitch(inline);
+			if (value === undefined) throw new Error(`invalid boolean value "${inline}" for -${written}: must be one of: "0", "1", "f", "t", "false", "true"`);
+			flags.switches.set(name, value);
+			continue;
+		}
+		const kind = valueFlags[name];
+		if (kind === undefined) throw new Error(`flag provided but not defined: -${written}`);
+		const value = inline ?? args[++index];
+		if (value === undefined) throw new Error(`flag needs an argument: -${written}`);
+		const problem = flagValueProblem(name, value, table);
+		if (problem !== undefined) throw new Error(`invalid value "${value}" for flag -${written}: ${problem}`);
+		if (kind !== 'slice' && kind !== 'map' && flags.values.has(name)) throw new Error(`invalid value "${value}" for flag -${written}: setting the flag multiple times`);
+		flags.values.set(name, [...(flags.values.get(name) ?? []), value]);
+	}
+	return flags;
+}
+
+/**
+ * Reads what a command was asked for as Terragrunt reads it: first the environment variables of each flag, the current
+ * name before the deprecated ones, each value checked as the flag's would be, then the command line, which overrides
+ * them. Then, as Terragrunt carries out the flags, the global ones before the command's own: a deprecated variable that
+ * the command line does not override is warned about, or refused under strict mode or a strict control against
+ * deprecated variables; each completed experiment or strict control asked for is warned about, since setting one no
+ * longer does anything; and each of the command's deprecated flags that is set is warned about, or refused under strict
+ * mode or its own strict control, before the command's checks of what was asked for together. None of that is done
+ * when help or the version is asked for.
+ *
+ * @param argv the arguments after the command's name.
+ * @param table the command's own flags.
+ * @param env the environment.
+ * @returns what was asked for.
+ * @throws Error in Terragrunt's words for a flag or variable that is refused or has a value it cannot take.
+ */
+function readCommandSettings(argv: string[], table: CommandFlagTable, env: NodeJS.ProcessEnv): CommandSettings {
+	const environment = { ...GLOBAL_ENVIRONMENT, ...table.environment };
+	const valueFlags = { ...GLOBAL_VALUE_FLAGS, ...table.values };
+	const fromEnvironment = new Map<string, { name: string; value: string }>();
+	const environmentSwitches = new Map<string, boolean>();
+	const environmentValues = new Map<string, string[]>();
+	const switchFromEnvironment = (name: string, text: string): boolean => {
+		const value = parseSwitch(text);
+		if (value === undefined) throw new Error(`invalid value "${text}" for env var ${name}: must be one of: "0", "1", "f", "t", "false", "true"`);
+		return value;
+	};
+	for (const [flag, names] of Object.entries(environment)) {
+		const kind = valueFlags[flag];
+		// An empty variable is unset. A flag that takes one value reads the first variable set, and one that takes many
+		// reads them all.
+		const set = names.filter(candidate => env[candidate] !== undefined && env[candidate] !== '');
+		if (set.length === 0) continue;
+		if (kind === undefined) {
+			const value = switchFromEnvironment(set[0], env[set[0]]!);
+			environmentSwitches.set(flag, value);
+			fromEnvironment.set(flag, { name: set[0], value: warnedValue(flag, kind, [env[set[0]]!], table) });
+			continue;
+		}
+		const many = kind === 'slice' || kind === 'map';
+		const read = many ? set : [set[0]];
+		const values: string[] = [];
+		for (const name of read) {
+			// A list's variable holds its values between commas, and an empty one is no value.
+			const items = many ? splitFlagText(flag, env[name]!, ',', table).filter(item => item !== '') : [env[name]!];
+			for (const item of items) {
+				const problem = flagValueProblem(flag, item, table);
+				if (problem !== undefined) throw new Error(`invalid value "${item}" for env var ${name}: ${problem}`);
+			}
+			values.push(...items);
+		}
+		if (values.length === 0) continue;
+		environmentValues.set(flag, values);
+		fromEnvironment.set(flag, { name: read[read.length - 1], value: warnedValue(flag, kind, values, table) });
+	}
+	for (const [name, flag] of Object.entries(table.negatedEnvironment ?? {})) {
+		if (env[name] === undefined || env[name] === '') continue;
+		const value = switchFromEnvironment(name, env[name]!);
+		if (!environmentSwitches.has(flag)) environmentSwitches.set(flag, !value);
+	}
+	// OpenTofu's TF_INPUT=false asks for what --non-interactive does, and is read when nothing else sets it.
+	if (!environmentSwitches.has('non-interactive') && env.TF_INPUT !== undefined && env.TF_INPUT !== '') {
+		environmentSwitches.set('non-interactive', !switchFromEnvironment('TF_INPUT', env.TF_INPUT));
+	}
+	const flags = readCommandFlags(argv, table);
+	const valuesOf = (flag: string): string[] => {
+		const written = flags.values.get(flag);
+		const set = environmentValues.get(flag) ?? [];
+		if (ENABLING_FLAGS.includes(flag)) return [...set, ...written ?? []];
+		return written ?? set;
+	};
+	const settings: CommandSettings = {
+		given: flag => flags.switches.has(flag) || flags.values.has(flag) || fromEnvironment.has(flag),
+		switchOf: flag => flags.switches.get(flag) ?? environmentSwitches.get(flag) ?? false,
+		valuesOf,
+		entriesOf: flag => new Map(valuesOf(flag).map(value => flagEntry(flag, value, table)!)),
+		positional: flags.positional
+	};
+	if (flags.switches.has('help') || flags.switches.has('version')) return settings;
+
+	const controls = settings.valuesOf('strict-control');
+	const strictMode = settings.switchOf('strict-mode');
+	const strict = strictMode || controls.includes('deprecated-env-vars') || controls.includes('terragrunt-prefix-env-vars');
+	const warnDeprecatedVariable = (flag: string): void => {
+		const used = fromEnvironment.get(flag);
+		if (used === undefined) return;
+		const current = environment[flag][0];
+		if (used.name === current || flags.switches.has(flag) || flags.values.has(flag)) return;
+		if (strict || (LEGACY_LOG_ENVIRONMENT.includes(used.name) && controls.includes('legacy-logs'))) {
+			throw new Error(`The \`${used.name}\` environment variable is no longer supported. Use \`${current}=${used.value}\` instead.`);
+		}
+		console.error(`The \`${used.name}\` environment variable is deprecated and will be removed in a future version of Terragrunt. Use \`${current}=${used.value}\` instead.`);
+	};
+	for (const flag of Object.keys(GLOBAL_ENVIRONMENT)) warnDeprecatedVariable(flag);
+	const experiments = [...new Set(settings.valuesOf('experiment'))].filter(name => EXPERIMENTS[name] === 'completed').sort();
+	if (experiments.length > 0) {
+		console.error(`The following experiment(s) are already completed: ${experiments.join(', ')}. Please remove any completed experiments, as setting them no longer does anything. For a list of all ongoing experiments, and the outcomes of previous experiments, see https://docs.terragrunt.com/reference/experiments`);
+	}
+	const completedControls = [...new Set(controls)].filter(name => STRICT_CONTROLS[name] === 'completed').sort();
+	if (completedControls.length > 0) {
+		console.error(`The following strict control(s) are already completed: ${completedControls.join(', ')}. Please remove any completed strict controls, as setting them no longer does anything. For a list of all ongoing strict controls, and the outcomes of previous strict controls, see https://docs.terragrunt.com/reference/strict-mode or get the actual list by running the \`terragrunt info strict\` command.`);
+	}
+	for (const flag of Object.keys(table.environment)) {
+		warnDeprecatedVariable(flag);
+		const deprecated = table.deprecated?.[flag];
+		if (deprecated !== undefined && (settings.switchOf(flag) || (valueFlags[flag] !== undefined && settings.valuesOf(flag).length > 0))) {
+			if (strictMode || controls.includes(flag)) throw new Error(deprecated.error);
+			console.error(deprecated.warning);
+		}
+		const problem = table.actions?.[flag]?.(settings);
+		if (problem !== undefined) throw new Error(problem);
+	}
+	return settings;
+}
+
+/**
+ * Checks a `--parallelism` value as Terragrunt's flag does once it reads it as an integer.
+ *
+ * @param value the value.
+ * @returns why it is refused, or undefined when it is taken.
+ */
+function parallelismProblem(value: string): string | undefined {
+	return goParseInt(value)! <= 0n ? 'must be positive' : undefined;
+}
+
+/** The flags of `terragrunt hcl format` besides the global ones. */
+const FORMAT_FLAGS: CommandFlagTable = {
+	values: {
+		'file': 'string', 'exclude-dir': 'slice', 'filter': 'slice', 'filters-file': 'string', 'discovery-boundary': 'string',
+		'parallelism': 'int'
+	},
+	checks: { 'parallelism': parallelismProblem },
+	switches: [
+		'check', 'diff', 'stdin', 'filter-affected', 'filter-allow-destroy', 'no-filters-file', 'queue-ignore-dag-order',
+		'queue-ignore-errors'
+	],
+	environment: {
+		'check': ['TG_CHECK', 'TG_HCLFMT_CHECK', 'TERRAGRUNT_CHECK'],
+		'diff': ['TG_DIFF', 'TG_HCLFMT_DIFF', 'TERRAGRUNT_DIFF'],
+		'stdin': ['TG_STDIN', 'TG_HCLFMT_STDIN', 'TERRAGRUNT_HCLFMT_STDIN'],
+		'file': ['TG_FILE', 'TG_HCLFMT_FILE', 'TERRAGRUNT_HCLFMT_FILE'],
+		'exclude-dir': ['TG_EXCLUDE_DIR', 'TG_HCLFMT_EXCLUDE_DIR', 'TERRAGRUNT_HCLFMT_EXCLUDE_DIR'],
+		'filter': ['TG_FILTER'],
+		'filter-affected': ['TG_FILTER_AFFECTED'],
+		'filters-file': ['TG_FILTERS_FILE'],
+		'no-filters-file': ['TG_NO_FILTERS_FILE']
+	}
 };
 
 /** What `hcl format` was asked to do. */
@@ -999,81 +1459,11 @@ async function filterFileLines(file: string): Promise<string[]> {
  *   where it may be given once; and when a filter is not valid.
  */
 async function parseFormatArgs(argv: string[], env: NodeJS.ProcessEnv): Promise<FormatOptions | 'help' | 'version'> {
-	const values = new Map<string, string[]>();
-	const switches = new Map<string, boolean>();
-	for (let index = 0; index < argv.length; index++) {
-		const argument = argv[index];
-		if (argument === '--') break;
-		// An argument that is not a flag is ignored, as Terragrunt ignores it.
-		if (!argument.startsWith('-') || argument === '-') continue;
-		const body = argument.replace(/^--?/, '');
-		const equals = body.indexOf('=');
-		const name = equals < 0 ? body : body.slice(0, equals);
-		const inline = equals < 0 ? undefined : body.slice(equals + 1);
-		if (FORMAT_SWITCHES.includes(name)) {
-			const value = inline === undefined ? true : parseSwitch(inline);
-			if (value === undefined) throw new Error(`invalid boolean value "${inline}" for flag -${name}`);
-			switches.set(name, value);
-			continue;
-		}
-		const arity = FORMAT_VALUE_FLAGS[name];
-		if (arity === undefined) throw new Error(`flag provided but not defined: -${name}`);
-		const value = inline ?? argv[++index];
-		if (value === undefined) throw new Error(`flag needs an argument: -${name}`);
-		if (arity === 'once' && values.has(name)) throw new Error(`invalid value "${value}" for flag -${name}: setting the flag multiple times`);
-		values.set(name, [...(values.get(name) ?? []), value]);
-	}
-	if (switches.get('help') || switches.get('h')) return 'help';
-	if (switches.get('version') || switches.get('v')) return 'version';
-
-	/**
-	 * Finds the environment variable that sets a flag: the current name, else the first deprecated one set.
-	 *
-	 * @param flag the flag.
-	 * @returns the variable's name and value, or undefined when none is set.
-	 */
-	const fromEnvironment = (flag: string): [string, string] | undefined => {
-		const names = FORMAT_ENVIRONMENT[flag] ?? [];
-		const name = names.find(candidate => env[candidate] !== undefined && env[candidate] !== '');
-		return name === undefined ? undefined : [name, env[name]!];
-	};
-	/**
-	 * Reads a switch from its flag, else from the environment.
-	 *
-	 * @param flag the flag.
-	 * @returns the switch's value, false when it is set nowhere.
-	 */
-	const switchOf = (flag: string): boolean => {
-		if (switches.has(flag)) return switches.get(flag)!;
-		const found = fromEnvironment(flag);
-		if (!found) return false;
-		const value = parseSwitch(found[1]);
-		if (value === undefined) throw new Error(`invalid value "${found[1]}" for env var ${found[0]}: must be one of: "0", "1", "f", "t", "false", "true"`);
-		return value;
-	};
-	/**
-	 * Reads a flag's values from the command line, else from the environment, where a list is comma-separated.
-	 *
-	 * @param flag the flag.
-	 * @returns the values, none when it is set nowhere.
-	 */
-	const valuesOf = (flag: string): string[] => {
-		if (values.has(flag)) return values.get(flag)!;
-		const found = fromEnvironment(flag);
-		if (!found) return [];
-		return FORMAT_VALUE_FLAGS[flag] === 'many' ? found[1].split(',') : [found[1]];
-	};
-
-	const strict = switchOf('strict-mode') || valuesOf('strict-control').includes('deprecated-env-vars');
-	for (const [flag, names] of Object.entries(FORMAT_ENVIRONMENT)) {
-		const used = fromEnvironment(flag);
-		if (!used || used[0] === names[0] || switches.has(flag) || values.has(flag)) continue;
-		const advice = `The \`${used[0]}\` environment variable is deprecated and will be removed in a future version of Terragrunt. Use \`${names[0]}=${used[1]}\` instead.`;
-		if (strict) throw new Error(advice);
-		console.error(advice);
-	}
-	const parallelism = valuesOf('parallelism')[0];
-	if (parallelism !== undefined && !/^[+-]?\d+$/.test(parallelism)) throw new Error(`invalid value "${parallelism}" for flag -parallelism: must be 32-bit integer`);
+	// An argument that is not a flag is ignored, as Terragrunt ignores it.
+	const { given, switchOf, valuesOf } = readCommandSettings(argv, FORMAT_FLAGS, env);
+	// Help and version are shown whatever value they are given, as Terragrunt shows them.
+	if (given('help')) return 'help';
+	if (given('version')) return 'version';
 
 	const workingDir = path.resolve(valuesOf('working-dir')[0] ?? process.cwd());
 	// An empty value names no file, as when the flag is not given.
@@ -1309,11 +1699,16 @@ function renderedJson(plain: unknown): string {
 		}
 		if (Array.isArray(value)) return `[${value.map((item, index) => write(item, `${path}.${index}`)).join(',')}]`;
 		if (isRecord(value)) {
-			return `{${Object.keys(value).sort(compareStrings).map(key => `${JSON.stringify(key)}:${write(value[key], `${path}.${key}`)}`).join(',')}}`;
+			return `{${Object.keys(value).sort(compareStrings).map(key => `${goJsonString(key)}:${write(value[key], `${path}.${key}`)}`).join(',')}}`;
 		}
-		return JSON.stringify(value);
+		return typeof value === 'string' ? goJsonString(value) : JSON.stringify(value);
 	};
 	return write(plain, '');
+}
+
+/** A string as Go's encoding/json writes it: as JSON does, and with `<`, `>`, `&`, U+2028 and U+2029 escaped too. */
+function goJsonString(value: string): string {
+	return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 /**
@@ -1394,19 +1789,29 @@ export async function stackGenerate(argv: string[]): Promise<number> {
 		console.warn(`No stack files found in ${workingDir} Nothing to generate.`);
 		return 0;
 	}
+	// The stack file is evaluated once, as Terragrunt evaluates it, and every unit and stack reads its attributes from that
+	// evaluation, so each local is evaluated once however many of them read it.
+	const written: Array<{block: any; name: string; offset: number}> = [];
 	for (const block of blocks) {
-		const attribute = (name: string): any => block.children?.find((child: any) => child.type === 'attribute' && child.value === name);
-		const evaluate = async (name: string): Promise<unknown> => {
-			const item = attribute(name);
-			if (!item) return undefined;
+		for (const name of ['source', 'path', 'no_dot_terragrunt_stack', 'values']) {
+			const item = block.children?.find((child: any) => child.type === 'attribute' && child.value === name);
+			if (!item) continue;
 			const value = item.children?.find((child: any) => child.type !== 'attribute_identifier');
 			if (!value?.location?.start || value.location.start.offset === undefined) throw new Error(`${name} in ${block.value} is missing a value`);
-			const result = await evaluator.evaluateAtPosition(stackPath, content, workingDir, offsetPosition(content, value.location.start.offset));
+			written.push({block, name, offset: value.location.start.offset});
+		}
+	}
+	const evaluated = await evaluator.evaluateAtPositions(stackPath, content, workingDir, written.map(entry => offsetPosition(content, entry.offset)));
+	for (const block of blocks) {
+		const evaluate = (name: string): unknown => {
+			const index = written.findIndex(entry => entry.block === block && entry.name === name);
+			if (index === -1) return undefined;
+			const result = evaluated[index];
 			if (!result) throw new Error(`Unable to evaluate ${name} in ${stackPath}`);
 			return runtimeValueToPlain(result);
 		};
-		const source = await evaluate('source');
-		const generatedPath = await evaluate('path');
+		const source = evaluate('source');
+		const generatedPath = evaluate('path');
 		if (typeof source !== 'string' || typeof generatedPath !== 'string' || source === '' || generatedPath === '') throw new Error(`${block.value} requires non-empty source and path attributes`);
 		const root = await fs.realpath(workingDir);
 		const acquired = await acquireModuleSource(source, root);
@@ -1415,7 +1820,7 @@ export async function stackGenerate(argv: string[]): Promise<number> {
 			await acquired.cleanup();
 			throw new Error(`Stack source must be inside the working directory: ${source}`);
 		}
-		const noDot = Boolean(await evaluate('no_dot_terragrunt_stack'));
+		const noDot = Boolean(evaluate('no_dot_terragrunt_stack'));
 		const targetDir = path.resolve(root, noDot ? generatedPath : path.join('.terragrunt-stack', generatedPath));
 		try {
 			const realSource = acquired.root;
@@ -1425,7 +1830,7 @@ export async function stackGenerate(argv: string[]): Promise<number> {
 			await fs.access(realSource);
 			await fs.rm(targetDir, {recursive: true, force: true});
 			await copyDirectory(realSource, targetDir);
-			const values = await evaluate('values');
+			const values = evaluate('values');
 			if (values !== undefined) {
 				if (!isRecord(values)) throw new Error(`${block.value} values must evaluate to an object`);
 				const entries = Object.entries(values as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));
@@ -1474,66 +1879,315 @@ async function stackLifecycle(command: 'run' | 'output' | 'clean', argv: string[
 	return executeTerraformCommand(executionArgs);
 }
 
-async function renderConfig(argv: string[]): Promise<number> {
-	let workingDir = process.cwd();
-	let configName = 'terragrunt.hcl';
-	let json = false;
-	for (let index = 0; index < argv.length; index++) {
-		const argument = argv[index];
-		if (argument === '--help' || argument === '-h') {
-			console.log(renderUsage());
-			return 0;
+/**
+ * Whether the offline-cas experiment is on, which the flags of CAS's offline mode need: asked for by name, or by
+ * experiment mode, which turns on every experiment that is not completed.
+ */
+function offlineCasEnabled(settings: CommandSettings): boolean {
+	return settings.valuesOf('experiment').includes('offline-cas') || settings.switchOf('experiment-mode');
+}
+
+/**
+ * The first of a flag's paths that does not compile as a glob, as Terragrunt finds when the flag turns each into a
+ * filter.
+ *
+ * @param flag the flag.
+ * @returns a check of what was asked for.
+ */
+function pathGlobsAction(flag: string): (settings: CommandSettings) => string | undefined {
+	return settings => settings.valuesOf(flag).map(pathGlobProblem).find(problem => problem !== undefined);
+}
+
+/** What Terragrunt's experiment check says of a flag of CAS's offline mode without the offline-cas experiment. */
+const casExperimentRequired = (flag: string): string => `--${flag} requires the 'offline-cas' experiment to be enabled (e.g., --experiment=offline-cas)`;
+
+/** What Terragrunt says when CAS's offline mode is asked for with a refresh. */
+const CAS_OFFLINE_AND_REFRESH = 'Using the `--cas-offline` and `--cas-refresh` flags simultaneously is not supported: offline mode answers from the persisted probe cache that refresh ignores.';
+
+/**
+ * The flags of Terragrunt v1.2.2's `run` besides the global ones, which `render` takes as well, as Terragrunt reads each
+ * and with the variables that set each, in the order of their names, which is the order Terragrunt carries them out in.
+ */
+const RUN_FLAGS: CommandFlagTable = {
+	values: {
+		'auth-provider-cmd': 'string', 'cas-clone-depth': 'int', 'cas-probe-ttl': 'string', 'config': 'string',
+		'discovery-boundary': 'string', 'download-dir': 'string', 'engine-cache-path': 'string', 'engine-log-level': 'string',
+		'feature': 'map', 'filter': 'slice', 'filters-file': 'string', 'graph-root': 'string', 'iam-assume-role': 'string',
+		'iam-assume-role-duration': 'int64', 'iam-assume-role-session-name': 'string', 'iam-assume-role-web-identity-token': 'string',
+		'json-out-dir': 'string', 'out-dir': 'string', 'parallelism': 'int', 'provider-cache-dir': 'string',
+		'provider-cache-hostname': 'string', 'provider-cache-port': 'int', 'provider-cache-registry-names': 'slice',
+		'provider-cache-token': 'string', 'queue-exclude-dir': 'slice', 'queue-excludes-file': 'string', 'queue-include-dir': 'slice',
+		'queue-include-units-reading': 'slice', 'report-file': 'string', 'report-format': 'string', 'report-schema-file': 'string',
+		'source': 'string', 'source-map': 'map', 'tf-path': 'string', 'units-that-include': 'slice', 'version-manager-file-name': 'slice'
+	},
+	switches: [
+		'backend-bootstrap', 'backend-require-bootstrap', 'cas-offline', 'cas-refresh', 'dependency-fetch-output-from-state',
+		'destroy-dependencies-check', 'disable-bucket-update', 'disable-command-validation', 'engine-skip-check', 'experimental-engine',
+		'fail-fast', 'filter-affected', 'filter-allow-destroy', 'inputs-debug', 'no-auto-approve', 'no-auto-init',
+		'no-auto-provider-cache-dir', 'no-auto-retry', 'no-cas', 'no-dependency-fetch-output-from-state', 'no-dependency-outputs',
+		'no-destroy-dependencies-check', 'no-discovery-auth-provider-cmd', 'no-engine', 'no-filters-file', 'no-hooks',
+		'no-stack-generate', 'provider-cache', 'queue-exclude-external', 'queue-ignore-dag-order', 'queue-ignore-errors',
+		'queue-include-external', 'queue-strict-include', 'source-update', 'summary-disable', 'summary-per-unit', 'tf-forward-stdout',
+		'use-partial-parse-config-cache'
+	],
+	environment: {
+		'auth-provider-cmd': ['TG_AUTH_PROVIDER_CMD', 'TERRAGRUNT_AUTH_PROVIDER_CMD'],
+		'backend-bootstrap': ['TG_BACKEND_BOOTSTRAP'],
+		'backend-require-bootstrap': ['TG_BACKEND_REQUIRE_BOOTSTRAP', 'TERRAGRUNT_FAIL_ON_STATE_BUCKET_CREATION'],
+		'cas-clone-depth': ['TG_CAS_CLONE_DEPTH'],
+		'cas-offline': ['TG_CAS_OFFLINE'],
+		'cas-probe-ttl': ['TG_CAS_PROBE_TTL'],
+		'cas-refresh': ['TG_CAS_REFRESH'],
+		'config': ['TG_CONFIG', 'TERRAGRUNT_CONFIG'],
+		'dependency-fetch-output-from-state': ['TG_DEPENDENCY_FETCH_OUTPUT_FROM_STATE', 'TERRAGRUNT_FETCH_DEPENDENCY_OUTPUT_FROM_STATE'],
+		'destroy-dependencies-check': ['TG_DESTROY_DEPENDENCIES_CHECK'],
+		'disable-bucket-update': ['TG_DISABLE_BUCKET_UPDATE', 'TERRAGRUNT_DISABLE_BUCKET_UPDATE'],
+		'disable-command-validation': ['TG_DISABLE_COMMAND_VALIDATION', 'TERRAGRUNT_DISABLE_COMMAND_VALIDATION'],
+		'discovery-boundary': ['TG_DISCOVERY_BOUNDARY'],
+		'download-dir': ['TG_DOWNLOAD_DIR', 'TERRAGRUNT_DOWNLOAD', 'TERRAGRUNT_DOWNLOAD_DIR'],
+		'engine-cache-path': ['TG_ENGINE_CACHE_PATH', 'TERRAGRUNT_ENGINE_CACHE_PATH'],
+		'engine-log-level': ['TG_ENGINE_LOG_LEVEL', 'TERRAGRUNT_ENGINE_LOG_LEVEL'],
+		'engine-skip-check': ['TG_ENGINE_SKIP_CHECK', 'TERRAGRUNT_ENGINE_SKIP_CHECK'],
+		'experimental-engine': ['TG_EXPERIMENTAL_ENGINE', 'TERRAGRUNT_EXPERIMENTAL_ENGINE'],
+		'fail-fast': ['TG_FAIL_FAST'],
+		'feature': ['TG_FEATURE', 'TERRAGRUNT_FEATURE'],
+		'filter': ['TG_FILTER'],
+		'filter-affected': ['TG_FILTER_AFFECTED'],
+		'filter-allow-destroy': ['TG_FILTER_ALLOW_DESTROY'],
+		'filters-file': ['TG_FILTERS_FILE'],
+		'graph-root': ['TG_GRAPH_ROOT', 'TERRAGRUNT_GRAPH_ROOT'],
+		'iam-assume-role': ['TG_IAM_ASSUME_ROLE', 'TERRAGRUNT_IAM_ROLE'],
+		'iam-assume-role-duration': ['TG_IAM_ASSUME_ROLE_DURATION', 'TERRAGRUNT_IAM_ASSUME_ROLE_DURATION'],
+		'iam-assume-role-session-name': ['TG_IAM_ASSUME_ROLE_SESSION_NAME', 'TERRAGRUNT_IAM_ASSUME_ROLE_SESSION_NAME'],
+		'iam-assume-role-web-identity-token': [
+			'TG_IAM_ASSUME_ROLE_WEB_IDENTITY_TOKEN', 'TERRAGRUNT_IAM_WEB_IDENTITY_TOKEN', 'TERRAGRUNT_IAM_ASSUME_ROLE_WEB_IDENTITY_TOKEN'
+		],
+		'inputs-debug': ['TG_INPUTS_DEBUG', 'TERRAGRUNT_DEBUG'],
+		'json-out-dir': ['TG_JSON_OUT_DIR', 'TERRAGRUNT_JSON_OUT_DIR'],
+		'no-auto-approve': ['TG_NO_AUTO_APPROVE'],
+		'no-auto-init': ['TG_NO_AUTO_INIT'],
+		'no-auto-provider-cache-dir': ['TG_NO_AUTO_PROVIDER_CACHE_DIR'],
+		'no-auto-retry': ['TG_NO_AUTO_RETRY'],
+		'no-cas': ['TG_NO_CAS'],
+		'no-dependency-fetch-output-from-state': ['TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE'],
+		'no-dependency-outputs': ['TG_NO_DEPENDENCY_OUTPUTS'],
+		'no-destroy-dependencies-check': ['TG_NO_DESTROY_DEPENDENCIES_CHECK'],
+		'no-discovery-auth-provider-cmd': ['TG_NO_DISCOVERY_AUTH_PROVIDER_CMD'],
+		'no-engine': ['TG_NO_ENGINE'],
+		'no-filters-file': ['TG_NO_FILTERS_FILE'],
+		'no-hooks': ['TG_NO_HOOKS'],
+		'no-stack-generate': ['TG_NO_STACK_GENERATE'],
+		'out-dir': ['TG_OUT_DIR', 'TERRAGRUNT_OUT_DIR'],
+		'parallelism': ['TG_PARALLELISM', 'TERRAGRUNT_PARALLELISM'],
+		'provider-cache': ['TG_PROVIDER_CACHE', 'TERRAGRUNT_PROVIDER_CACHE'],
+		'provider-cache-dir': ['TG_PROVIDER_CACHE_DIR', 'TERRAGRUNT_PROVIDER_CACHE_DIR'],
+		'provider-cache-hostname': ['TG_PROVIDER_CACHE_HOSTNAME', 'TERRAGRUNT_PROVIDER_CACHE_HOSTNAME'],
+		'provider-cache-port': ['TG_PROVIDER_CACHE_PORT', 'TERRAGRUNT_PROVIDER_CACHE_PORT'],
+		'provider-cache-registry-names': ['TG_PROVIDER_CACHE_REGISTRY_NAMES', 'TERRAGRUNT_PROVIDER_CACHE_REGISTRY_NAMES'],
+		'provider-cache-token': ['TG_PROVIDER_CACHE_TOKEN', 'TERRAGRUNT_PROVIDER_CACHE_TOKEN'],
+		'queue-exclude-dir': ['TG_QUEUE_EXCLUDE_DIR', 'TERRAGRUNT_EXCLUDE_DIR'],
+		'queue-exclude-external': ['TG_QUEUE_EXCLUDE_EXTERNAL', 'TERRAGRUNT_IGNORE_EXTERNAL_DEPENDENCIES'],
+		'queue-excludes-file': ['TG_QUEUE_EXCLUDES_FILE', 'TERRAGRUNT_EXCLUDES_FILE'],
+		'queue-ignore-dag-order': ['TG_QUEUE_IGNORE_DAG_ORDER', 'TERRAGRUNT_IGNORE_DEPENDENCY_ORDER'],
+		'queue-ignore-errors': ['TG_QUEUE_IGNORE_ERRORS', 'TERRAGRUNT_IGNORE_DEPENDENCY_ERRORS'],
+		'queue-include-dir': ['TG_QUEUE_INCLUDE_DIR', 'TERRAGRUNT_INCLUDE_DIR'],
+		'queue-include-external': ['TG_QUEUE_INCLUDE_EXTERNAL', 'TERRAGRUNT_INCLUDE_EXTERNAL_DEPENDENCIES'],
+		'queue-include-units-reading': ['TG_QUEUE_INCLUDE_UNITS_READING', 'TERRAGRUNT_QUEUE_INCLUDE_UNITS_READING'],
+		'queue-strict-include': ['TG_QUEUE_STRICT_INCLUDE', 'TERRAGRUNT_STRICT_INCLUDE'],
+		'report-file': ['TG_REPORT_FILE'],
+		'report-format': ['TG_REPORT_FORMAT'],
+		'report-schema-file': ['TG_REPORT_SCHEMA_FILE'],
+		'source': ['TG_SOURCE', 'TERRAGRUNT_SOURCE'],
+		'source-map': ['TG_SOURCE_MAP', 'TERRAGRUNT_SOURCE_MAP'],
+		'source-update': ['TG_SOURCE_UPDATE', 'TERRAGRUNT_SOURCE_UPDATE'],
+		'summary-disable': ['TG_SUMMARY_DISABLE'],
+		'summary-per-unit': ['TG_SUMMARY_PER_UNIT'],
+		'tf-forward-stdout': ['TG_TF_FORWARD_STDOUT', 'TERRAGRUNT_FORWARD_TF_STDOUT', 'TERRAGRUNT_INCLUDE_MODULE_PREFIX'],
+		'tf-path': ['TG_TF_PATH', 'TERRAGRUNT_TFPATH'],
+		'units-that-include': ['TG_UNITS_THAT_INCLUDE', 'TERRAGRUNT_MODULES_THAT_INCLUDE'],
+		'use-partial-parse-config-cache': ['TG_USE_PARTIAL_PARSE_CONFIG_CACHE', 'TERRAGRUNT_USE_PARTIAL_PARSE_CONFIG_CACHE'],
+		'version-manager-file-name': ['TG_VERSION_MANAGER_FILE_NAME']
+	},
+	// The old names of the switches that turn something off read the opposite of what the switch says, without a warning.
+	negatedEnvironment: {
+		'TERRAGRUNT_AUTO_APPROVE': 'no-auto-approve', 'TERRAGRUNT_AUTO_INIT': 'no-auto-init', 'TERRAGRUNT_AUTO_RETRY': 'no-auto-retry'
+	},
+	checks: {
+		'parallelism': parallelismProblem,
+		'cas-probe-ttl': value => {
+			const ttl = goParseDuration(value);
+			if (typeof ttl !== 'bigint') return ttl.problem;
+			return ttl < 0n ? 'must not be negative' : undefined;
+		},
+		// An empty format is CSV's.
+		'report-format': value => value === '' || value === 'csv' || value === 'json' ? undefined : `unsupported report format: ${value}`
+	},
+	splitters: {
+		// A source URL's `?ref=` is not where its entry splits.
+		'source-map': (text, separator) => text.replaceAll('?ref=', '\0').split(separator).map(part => part.replaceAll('\0', '?ref='))
+	},
+	deprecated: {
+		'dependency-fetch-output-from-state': {
+			warning: 'The `--dependency-fetch-output-from-state` flag is deprecated. Dependency outputs are read from state by default as of v1.2.0. Remove the flag, or use --no-dependency-fetch-output-from-state to opt out.',
+			error: 'The `--dependency-fetch-output-from-state` flag is no longer supported. Dependency outputs are read from state by default as of v1.2.0. Remove the flag, or use --no-dependency-fetch-output-from-state to opt out.'
+		},
+		'disable-command-validation': {
+			warning: 'The `--disable-command-validation` flag is deprecated and will be removed in a future version of Terragrunt. Command validation has been removed entirely, and you can pass any command to `terragrunt run`.',
+			error: 'The `--disable-command-validation` flag is no longer supported. Command validation has been removed entirely, and you can pass any command to `terragrunt run`.'
+		},
+		'no-destroy-dependencies-check': {
+			warning: 'The `--no-destroy-dependencies-check` flag is deprecated and will be removed in a future version of Terragrunt. This flag is now ignored. Use `--destroy-dependencies-check` to enable dependency checks during destroy operations.',
+			error: 'The `--no-destroy-dependencies-check` flag is no longer supported. Use `--destroy-dependencies-check` to enable dependency checks during destroy operations.'
+		},
+		'queue-exclude-external': {
+			warning: 'The `--queue-exclude-external` flag is deprecated and will be removed in a future version of Terragrunt. External dependencies are now excluded by default.',
+			error: 'The `--queue-exclude-external` flag is no longer supported. External dependencies are now excluded by default. Use --queue-include-external to include them.'
+		},
+		'queue-strict-include': {
+			warning: 'The `--queue-strict-include` flag is deprecated and will be removed in a future version of Terragrunt. The behavior of Terragrunt when using `--queue-strict-include` is now the default behavior.',
+			error: 'The `--queue-strict-include` flag is no longer supported. The behavior of Terragrunt when using `--queue-strict-include` is now the default behavior.'
+		},
+		'units-that-include': {
+			warning: 'The `--units-that-include` flag is deprecated and will be removed in a future version of Terragrunt. Use `--filter=\'reading=<path>\'` to include units that include or read the specified configuration.',
+			error: 'The `--units-that-include` flag is no longer supported. Use `--filter=\'reading=<path>\'` to include units that include or read the specified configuration.'
 		}
-		if (argument === '--json' || argument === '--format=json') { json = true; continue; }
-		if (argument === '--format') {
-			const format = argv[++index];
-			if (format !== 'json') throw new Error('Only JSON render output is supported');
-			json = true;
-			continue;
-		}
-		if (argument === '--working-dir') {
-			const value = argv[++index];
-			if (!value) throw new Error('--working-dir requires a path');
-			workingDir = path.resolve(value);
-			continue;
-		}
-		if (argument === '--config') {
-			const value = argv[++index];
-			if (!value) throw new Error('--config requires a path');
-			configName = value;
-			continue;
-		}
-		if (argument.startsWith('-')) throw new Error(`Unknown render option ${argument}`);
+	},
+	actions: {
+		'cas-offline': settings => {
+			if (!settings.switchOf('cas-offline')) return undefined;
+			if (!offlineCasEnabled(settings)) return casExperimentRequired('cas-offline');
+			return settings.switchOf('cas-refresh') ? CAS_OFFLINE_AND_REFRESH : undefined;
+		},
+		'cas-probe-ttl': settings => settings.valuesOf('cas-probe-ttl').length > 0 && !offlineCasEnabled(settings) ? casExperimentRequired('cas-probe-ttl') : undefined,
+		'cas-refresh': settings => {
+			if (!settings.switchOf('cas-refresh')) return undefined;
+			if (!offlineCasEnabled(settings)) return casExperimentRequired('cas-refresh');
+			return settings.switchOf('cas-offline') ? CAS_OFFLINE_AND_REFRESH : undefined;
+		},
+		'queue-exclude-dir': pathGlobsAction('queue-exclude-dir'),
+		'queue-include-dir': pathGlobsAction('queue-include-dir'),
+		'queue-include-units-reading': pathGlobsAction('queue-include-units-reading'),
+		'units-that-include': pathGlobsAction('units-that-include')
 	}
-	if (!json) throw new Error('Render output requires --json or --format=json');
+};
+
+/**
+ * The flags of `terragrunt render` besides the global ones: those of `run`, which Terragrunt carries out first, then
+ * render's own.
+ */
+const RENDER_FLAGS: CommandFlagTable = {
+	...RUN_FLAGS,
+	values: { ...RUN_FLAGS.values, 'format': 'string', 'out': 'string' },
+	switches: [...RUN_FLAGS.switches, 'json', 'write', 'with-metadata', 'disable-dependent-modules', 'all'],
+	aliases: { 'w': 'write', 'a': 'all', 'json-out': 'out' },
+	// Every flag of render's own is read from TG_RENDER_<NAME> as well, a name Terragrunt has deprecated.
+	environment: {
+		...RUN_FLAGS.environment,
+		'format': ['TG_FORMAT', 'TG_RENDER_FORMAT'],
+		'json': ['TG_JSON', 'TG_RENDER_JSON'],
+		'write': ['TG_WRITE', 'TG_RENDER_WRITE'],
+		'out': ['TG_OUT', 'TG_RENDER_JSON_OUT', 'TERRAGRUNT_JSON_OUT', 'TG_RENDER_OUT'],
+		'with-metadata': ['TG_WITH_METADATA', 'TG_RENDER_JSON_WITH_METADATA', 'TERRAGRUNT_WITH_METADATA', 'TG_RENDER_WITH_METADATA'],
+		'disable-dependent-modules': [
+			'TG_DISABLE_DEPENDENT_MODULES', 'TG_RENDER_JSON_DISABLE_DEPENDENT_MODULES', 'TERRAGRUNT_JSON_DISABLE_DEPENDENT_MODULES',
+			'TG_RENDER_DISABLE_DEPENDENT_MODULES'
+		],
+		'all': ['TG_ALL', 'TG_RENDER_ALL']
+	}
+};
+
+/** The switches of `terragrunt render` that tghclp does not carry out, refused when turned on rather than ignored. */
+const RENDER_UNSUPPORTED_SWITCHES = ['write', 'with-metadata', 'disable-dependent-modules', 'all'];
+
+/**
+ * Reads what `render` was asked for, by its flags, the global ones and their environment variables.
+ *
+ * @param argv the arguments after `render`.
+ * @param env the environment.
+ * @returns what was asked for.
+ * @throws Error in Terragrunt's words for a flag or variable that is refused or has a value it cannot take.
+ */
+export function readRenderSettings(argv: string[], env: NodeJS.ProcessEnv): CommandSettings {
+	return readCommandSettings(argv, RENDER_FLAGS, env);
+}
+
+/**
+ * Runs `tghclp render`, which prints a unit's configuration as `terragrunt render` does: as HCL unless JSON is asked
+ * for with `--json` or `--format json`, `--json` winning over `--format hcl`, with the global flags and those of `run`
+ * taken after the command, and the arguments that are not flags handed to get_terraform_cli_args().
+ *
+ * @param argv the arguments after `render`.
+ * @returns 0 once the configuration is printed, 2 when a part of it could not be resolved.
+ * @throws when a flag is refused, the format is not hcl or json, a filter file holds a query that is not a filter, or
+ *   the configuration cannot be read.
+ */
+async function renderConfig(argv: string[]): Promise<number> {
+	const settings = readRenderSettings(argv, process.env);
+	const { given, switchOf, valuesOf, entriesOf, positional } = settings;
+	// Help and version are shown whatever value they are given, as Terragrunt shows them.
+	if (given('help')) {
+		console.log(renderUsage());
+		return 0;
+	}
+	if (given('version')) {
+		await printVersion();
+		return 0;
+	}
+	// --filter renders every unit it selects, as --all does.
+	const unsupported = RENDER_UNSUPPORTED_SWITCHES.find(name => switchOf(name)) ?? ['out', 'filter'].find(name => given(name));
+	if (unsupported !== undefined) throw new Error(`tghclp render does not support --${unsupported}`);
+	const format = valuesOf('format')[0];
+	if (format !== undefined && format !== 'hcl' && format !== 'json') throw new Error(`invalid format: ${format}`);
+	// --json sets the format whatever value it is given, after --format, as Terragrunt's flag action does.
+	const json = given('json') || format === 'json';
+	const workingDir = path.resolve(valuesOf('working-dir')[0] ?? process.cwd());
+	// Terragrunt reads its filter files before the configuration, whether or not anything is filtered, and refuses a
+	// query in them that is not a filter: those of the excludes file, each negated, then those of the filters file.
+	const queries = (await filterFileLines(path.resolve(workingDir, valuesOf('queue-excludes-file')[0] ?? '.terragrunt-excludes'))).map(line => `!${line}`);
+	if (!switchOf('no-filters-file')) queries.push(...await filterFileLines(path.resolve(workingDir, valuesOf('filters-file')[0] ?? '.terragrunt-filters')));
+	parseFilterQueries(queries);
+	const tfPath = valuesOf('tf-path')[0];
+	const strictControls = enabledStrictControls(settings);
+	const runSettings: RunSettings = {
+		source: valuesOf('source')[0] ?? '',
+		sourceMap: entriesOf('source-map'),
+		// A relative download directory is the working directory's.
+		downloadDir: path.resolve(workingDir, valuesOf('download-dir')[0] ?? '.terragrunt-cache'),
+		legacyGcsPublicPrefix: strictControls.includes('legacy-gcs-public-prefix'),
+		featureFlags: entriesOf('feature'),
+		authProviderCmd: valuesOf('auth-provider-cmd')[0]
+	};
+	let configName = valuesOf('config')[0];
+	// Terragrunt looks for its JSON configuration first.
+	configName ??= await pathExists(path.join(workingDir, 'terragrunt.hcl.json')) ? 'terragrunt.hcl.json' : 'terragrunt.hcl';
 	const configPath = path.resolve(workingDir, configName);
 	const root = await fs.realpath(workingDir);
 	const realConfig = await fs.realpath(configPath);
 	const relative = path.relative(root, realConfig);
 	if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Render configuration is outside the working directory: ${configPath}`);
 	const content = await fs.readFile(realConfig, 'utf8');
-	if (realConfig.endsWith('.json')) {
-		const parsed: unknown = parseJsonDocument(content);
-		validateJSONShape(parsed, path.basename(realConfig));
-		process.stdout.write(`${renderedJson(parsed)}\n`);
-		return 0;
-	}
-	const evaluator = evaluatorFor({terraformCommand: 'render', partialRender: true});
-	const result = await evaluator.evaluateRenderedConfig(realConfig, content, root);
-	process.stdout.write(`${renderedJson(runtimeValueToPlain(result))}\n`);
+	// The arguments that are not flags go to OpenTofu, flags with one dash, and so does -no-color when colour is turned
+	// off and they do not hold it already; get_terraform_cli_args() sees them in the order Terragrunt gives them.
+	const cliArgs = ['render', ...positional.map(singleDashFlag)];
+	if (switchOf('no-color') && !cliArgs.includes('-no-color')) cliArgs.push('-no-color');
+	const evaluator = evaluatorFor({
+		terraformCommand: 'render',
+		terraformCliArgs: orderedCliArgs(cliArgs),
+		experiments: valuesOf('experiment'),
+		// A relative path to the executable is the working directory's; a bare name is looked up on PATH.
+		tfPath: tfPath !== undefined && !path.isAbsolute(tfPath) && tfPath.includes(path.sep) ? path.join(workingDir, tfPath) : tfPath,
+		skipOutputs: switchOf('no-dependency-outputs'),
+		runSettings,
+		strictControls,
+		partialRender: true
+	});
+	const config = await evaluator.evaluateRenderedConfig(realConfig, content, root, true);
+	process.stdout.write(json ? `${renderedJson(terragruntConfigAsCty(config))}\n` : terragruntConfigAsHcl(config));
 	const unresolved = evaluator.unresolvedRenderFields();
 	for (const entry of unresolved) {
 		process.stderr.write(`unresolved ${entry.field} in ${entry.file}: ${entry.reason}\n`);
 	}
 	return unresolved.length > 0 ? 2 : 0;
-}
-
-function generatedEntries(value: unknown): Array<[string, Record<string, unknown>]> {
-	if (!isRecord(value)) return [];
-	return Object.entries(value as Record<string, unknown>).map(([name, entry]) => {
-		if (!isRecord(entry)) throw new Error(`generate "${name}" must evaluate to an object`);
-		return [name, entry as Record<string, unknown>];
-	});
 }
 
 /**
@@ -1567,8 +2221,9 @@ function generatedEntries(value: unknown): Array<[string, Record<string, unknown
  *
  * @param options.skipOutputs never runs the binary for a dependency's outputs:
  *   they are the mocks the command is allowed, or unresolved, as Terragrunt's
- *   `hcl validate` sees them. Only for checking a configuration, never for
- *   running one.
+ *   `hcl validate` sees them, and as `render --no-dependency-outputs` asks.
+ *   Never for running a configuration.
+ * @param options.runSettings what the flags of `run` tell the evaluation.
  * @param options.readEncryptedSops reads a sops file that cannot be decrypted
  *   as written: its keys are there, and what is computed from its values is
  *   unresolved. Only `hcl validate --offline` sets it, and validation writes no
@@ -1579,10 +2234,12 @@ function evaluatorFor(options: {
 	terraformCommand?: string;
 	terraformCliArgs?: string[];
 	experiments?: string[];
+	strictControls?: readonly string[];
 	tfPath?: string;
 	partialRender?: boolean;
 	skipOutputs?: boolean;
 	readEncryptedSops?: boolean;
+	runSettings?: RunSettings;
 } = {}): ConfigEvaluator {
 	const terraformCommand = options.terraformCommand ?? '';
 	return new ConfigEvaluator({
@@ -1590,6 +2247,10 @@ function evaluatorFor(options: {
 		terraformCommand,
 		terraformCliArgs: options.terraformCliArgs ?? [],
 		...(options.experiments ? {experiments: options.experiments} : {}),
+		...(options.runSettings ? {runSettings: options.runSettings} : {}),
+		...(options.strictControls ? {strictControls: options.strictControls} : {}),
+		// Terragrunt's warnings go to stderr, as it writes them.
+		warn: message => console.error(message),
 		workspaceTrusted: true,
 		allowedPaths,
 		partialRender: options.partialRender,
@@ -1598,12 +2259,15 @@ function evaluatorFor(options: {
 		// so it has to reach the resolver. Without it every evaluation looked
 		// like the same command and a mock could not be scoped at all.
 		//
-		// The executable is resolved here rather than when the evaluator is
-		// built, so a configuration with no dependency to read needs neither
-		// binary installed.
-		resolveDependency: request => options.skipOutputs
-			? unreadDependencyOutputs(request, terraformCommand)
-			: dependencyOutputs(request, options.tfPath ?? tfPathForDependencies(), terraformCommand),
+		// The executable is resolved only for a dependency whose outputs are
+		// read, so a configuration with no dependency to read, or whose
+		// dependencies are disabled or skip their outputs, needs neither binary
+		// installed.
+		resolveDependency: async request => {
+			if (options.skipOutputs) return unreadDependencyOutputs(request, terraformCommand);
+			if (!request.enabled || request.skipOutputs) return skippedDependencyOutputs(request, terraformCommand);
+			return dependencyOutputs(request, options.tfPath ?? tfPathForDependencies(), terraformCommand);
+		},
 	});
 }
 
@@ -1676,21 +2340,37 @@ function allowedMocks(request: DependencyRequest, terraformCommand: string): Map
 }
 
 /**
- * A dependency's outputs without reading them: the mocks the command is allowed, or none.
+ * A dependency's outputs without reading them: its mocks when it is disabled, else the mocks the command is allowed,
+ * or none.
  *
  * Terragrunt's `hcl validate` never runs `output`, so a configuration validates where its dependencies cannot be read,
  * such as a fresh checkout with no providers installed. No outputs is unresolved, which validation does not report.
  *
  * @param request the dependency the evaluator found, with its evaluated mock settings.
  * @param terraformCommand the command being checked for, which decides whether the mocks apply.
- * @returns `{ outputs: … }` from the allowed mocks, or undefined.
+ * @returns `{ outputs: … }` from the mocks, or undefined.
  */
 async function unreadDependencyOutputs(
 	request: DependencyRequest,
 	terraformCommand: string
 ): Promise<RuntimeValue<ValueType> | undefined> {
-	const mocks = allowedMocks(request, terraformCommand);
+	const mocks = request.enabled ? allowedMocks(request, terraformCommand) : request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
 	return mocks === undefined ? undefined : outputsValue(new Map(mocks));
+}
+
+/**
+ * What a dependency that reads no outputs gives, as Terragrunt's setRenderedOutputs leaves it: a disabled one its
+ * mocks, one that skips its outputs its mocks where the command may see them, which a render always may, and
+ * otherwise no outputs at all.
+ *
+ * @param request the dependency, disabled or skipping its outputs, with its evaluated mock settings.
+ * @param terraformCommand the command being run.
+ * @returns `{ outputs: … }` from the mocks, or a value without `outputs`.
+ */
+function skippedDependencyOutputs(request: DependencyRequest, terraformCommand: string): RuntimeValue<ValueType> {
+	const declared = request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
+	const shown = !request.enabled || terraformCommand === 'render' || allowedMocks(request, terraformCommand) !== undefined;
+	return shown && declared !== undefined ? outputsValue(new Map(declared)) : makeObjectValue(new Map());
 }
 
 /**
@@ -1698,14 +2378,16 @@ async function unreadDependencyOutputs(
  * where the author allowed them for the command being run.
  *
  * The evaluator has already found the dependency block -- in the unit or a configuration merged into it -- and
- * evaluated `config_path` and the mock settings; this decides only what the outputs are.
+ * evaluated `config_path` and the mock settings; this decides only what the outputs are. The dependency is enabled
+ * and reads its outputs: {@link skippedDependencyOutputs} answers for one that does not.
  */
 async function dependencyOutputs(
 	request: DependencyRequest,
 	tfPath: string,
 	terraformCommand: string
 ): Promise<RuntimeValue<ValueType> | undefined> {
-	const {name, targetDir: target} = request;
+	const name = request.name;
+	const target = request.target!.dir;
 	const mocks = allowedMocks(request, terraformCommand);
 	const mocksApply = mocks !== undefined;
 	const declared = request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
@@ -1742,12 +2424,19 @@ async function dependencyOutputs(
 	if (!isRecord(raw)) {
 		return unreadable('output command returned an invalid output map');
 	}
+	// Each output's value is decoded as of the type recorded with it, as Terragrunt's
+	// TerraformOutputJSONToCtyValueMap decodes it.
 	const outputs = new Map<string, RuntimeValue<ValueType>>();
 	for (const [key, entry] of Object.entries(raw)) {
 		if (!isRecord(entry) || !('value' in entry)) {
 			return unreadable(`output ${key} has no value`);
 		}
-		outputs.set(key, convertToRuntimeValue(entry.value));
+		if (!('type' in entry)) return unreadable(`output ${key} has no type`);
+		try {
+			outputs.set(key, unmarshalValue(entry.value, unmarshalType(entry.type)));
+		} catch (error) {
+			return unreadable(`output ${key}: ${(error as Error).message}`);
+		}
 	}
 	// A unit that has never been applied is this case, not the one above:
 	// `tofu output -json` prints {} and exits 0 when there is no state, so the
@@ -1797,13 +2486,11 @@ async function materializeGeneratedFiles(
 	// mocked output failed on the one path that most needs it: a destroy of a
 	// unit whose dependency was never applied.
 	const evaluator = evaluatorFor({tfPath, terraformCommand});
-	const rendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(configPath, content, workDir)) as Record<string, unknown>;
-	const generate = generatedEntries(rendered.generate);
-	for (const [name, entry] of generate) {
+	const config = await evaluator.evaluateRenderedConfig(configPath, content, workDir);
+	for (const [name, entry] of config.generate) {
 		const relativePath = entry.path;
 		const contents = entry.contents;
-		if (typeof relativePath !== 'string' || relativePath.length === 0) throw new Error(`generate "${name}" requires a non-empty path`);
-		if (typeof contents !== 'string') throw new Error(`generate "${name}" requires string contents`);
+		if (relativePath.length === 0) throw new Error(`generate "${name}" requires a non-empty path`);
 		const root = await fs.realpath(workDir);
 		const target = path.resolve(path.dirname(configPath), relativePath);
 		// Both sides through realpath, or the comparison is between two
@@ -1819,7 +2506,7 @@ async function materializeGeneratedFiles(
 		const relative = path.relative(root, resolvedTarget);
 		if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Generated file is outside the working directory: ${target}`);
 		const exists = await pathExists(target);
-		const ifExists = typeof entry.if_exists === 'string' ? entry.if_exists : 'overwrite_terragrunt';
+		const ifExists = entry.ifExists;
 		if (exists && (ifExists === 'skip' || ifExists === 'skip_if_exists')) continue;
 		if (exists && ifExists === 'error') throw new Error(`Generated file already exists: ${target}`);
 		// `overwrite_terragrunt` means "overwrite a file THIS TOOL generated",
@@ -2201,10 +2888,9 @@ async function catalogJSONL(argv: string[]): Promise<number> {
 	const configPath = path.join(workingDir, 'terragrunt.hcl');
 	const content = await fs.readFile(configPath, 'utf8');
 	const evaluator = evaluatorFor();
-	const rendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(configPath, content, workingDir)) as Record<string, unknown>;
-	const catalog = rendered.catalog;
-	if (!isRecord(catalog)) throw new Error('catalog configuration is required');
-	const urls = (catalog as Record<string, unknown>).urls;
+	const catalog = await evaluator.evaluateCatalogConfig(configPath, content, workingDir);
+	if (!catalog) throw new Error('catalog configuration is required');
+	const urls = catalog.urls;
 	if (!Array.isArray(urls) || urls.some(url => typeof url !== 'string')) throw new Error('catalog.urls must be a list of strings');
 	for (const source of urls as string[]) {
 		const acquired = await acquireModuleSource(source, workingDir);
@@ -2213,9 +2899,8 @@ async function catalogJSONL(argv: string[]): Promise<number> {
 			const components = await discoverConfigs(catalogRoot, false, catalogRoot);
 			for (const component of components.filter(item => item.type === 'unit')) {
 			const componentContent = await fs.readFile(component.absPath, 'utf8');
-			const componentRendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(component.absPath, componentContent, workingDir)) as Record<string, unknown>;
-			const terraform = componentRendered.terraform as Record<string, unknown> | undefined;
-			process.stdout.write(`${JSON.stringify({kind: 'unit', title: path.basename(component.path), description: '', source, dir: component.path, component_source: terraform?.source ?? '', copyable: true})}\n`);
+			const componentConfig = await evaluator.evaluateRenderedConfig(component.absPath, componentContent, workingDir);
+			process.stdout.write(`${JSON.stringify({kind: 'unit', title: path.basename(component.path), description: '', source, dir: component.path, component_source: componentConfig.terraform?.source ?? '', copyable: true})}\n`);
 			}
 		} finally {
 			await acquired.cleanup();
@@ -2261,19 +2946,16 @@ async function backendCommand(argv: string[]): Promise<number> {
 		const sourceContent = await fs.readFile(sourcePath, 'utf8');
 		const destinationContent = await fs.readFile(destinationPath, 'utf8');
 		const evaluator = evaluatorFor();
-		const sourceRendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(sourcePath, sourceContent, workingDir)) as Record<string, unknown>;
-		const destinationRendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(destinationPath, destinationContent, workingDir)) as Record<string, unknown>;
-		const sourceState = sourceRendered.remote_state as Record<string, unknown> | undefined;
-		const destinationState = destinationRendered.remote_state as Record<string, unknown> | undefined;
-		if (!sourceState || !destinationState || typeof sourceState.backend !== 'string' || sourceState.backend !== destinationState.backend) throw new Error('backend migrate requires matching source and destination remote_state backends');
-		backendMigrate(sourceState.backend, backendConfigObject(sourceState), backendConfigObject(destinationState), workingDir);
+		const sourceState = terragruntConfigAsCty(await evaluator.evaluateRenderedConfig(sourcePath, sourceContent, workingDir)).remote_state as Record<string, unknown> | undefined;
+		const destinationState = terragruntConfigAsCty(await evaluator.evaluateRenderedConfig(destinationPath, destinationContent, workingDir)).remote_state as Record<string, unknown> | undefined;
+		if (!sourceState || !destinationState || sourceState.backend !== destinationState.backend) throw new Error('backend migrate requires matching source and destination remote_state backends');
+		backendMigrate(String(sourceState.backend), backendConfigObject(sourceState), backendConfigObject(destinationState), workingDir);
 		return 0;
 	}
 	const configPath = path.join(workingDir, 'terragrunt.hcl');
 	const content = await fs.readFile(configPath, 'utf8');
 	const evaluator = evaluatorFor();
-	const rendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(configPath, content, workingDir)) as Record<string, unknown>;
-	const remoteState = rendered.remote_state as Record<string, unknown> | undefined;
+	const remoteState = terragruntConfigAsCty(await evaluator.evaluateRenderedConfig(configPath, content, workingDir)).remote_state as Record<string, unknown> | undefined;
 	if (!remoteState || typeof remoteState.backend !== 'string') throw new Error('remote_state.backend is required for backend operations');
 	if (operation === 'bootstrap') {
 		if (remoteState.backend === 'local') {
@@ -2317,20 +2999,13 @@ async function executeTerraformCommand(argv: string[]): Promise<number> {
 	for (const configFile of selected) {
 		const unitDir = path.dirname(configFile);
 		const content = await fs.readFile(configFile, 'utf8');
-		let rendered: Record<string, unknown>;
-		if (configFile.endsWith('.json')) {
-			const parsed: unknown = parseJsonDocument(content);
-			validateJSONShape(parsed, path.basename(configFile));
-			rendered = parsed as Record<string, unknown>;
-		} else {
 		await materializeGeneratedFiles(configFile, content, executionWorkingDir, options.tfPath, options.command);
-			const evaluator = evaluatorFor({
-				terraformCommand: options.command,
-				terraformCliArgs: options.args,
-				tfPath: options.tfPath,
-			});
-			rendered = runtimeValueToPlain(await evaluator.evaluateRenderedConfig(configFile, content, executionWorkingDir)) as Record<string, unknown>;
-		}
+		const evaluator = evaluatorFor({
+			terraformCommand: options.command,
+			terraformCliArgs: options.args,
+			tfPath: options.tfPath,
+		});
+		const rendered = await evaluator.evaluateRenderedConfig(configFile, content, executionWorkingDir);
 		await runHooks(rendered, 'before_hook', options.command, unitDir, executionWorkingDir);
 		const result = spawnSync(executable, [options.command, ...options.args], {
 			cwd: unitDir,
@@ -2528,10 +3203,11 @@ async function loadUnits(units: string[], workingDir: string): Promise<Map<strin
  * `TF_VAR_` variables in the environment and in `extra_arguments` `env_vars`, `-var` and `-var-file` in
  * `extra_arguments` `arguments`, its `required_var_files` and the `optional_var_files` that exist, and the automatic
  * var files in the module and the unit directory, and `-var` and `-var-file` given to `hcl validate` itself. Every
- * `extra_arguments` block counts, whatever its commands.
+ * `extra_arguments` block counts, whatever its commands. A relative var file in `extra_arguments` is read from the
+ * directory `hcl validate` runs in, as Terragrunt reads it, not from the unit's.
  *
  * @param rendered the unit's rendered configuration.
- * @param unitDir directory of the unit; relative var files in the configuration are resolved against it.
+ * @param unitDir directory of the unit, whose automatic var files count.
  * @param moduleDir directory of the unit's module.
  * @param commandLine the `-var` and `-var-file` flags given to `hcl validate`, with each var file absolute.
  * @returns the names.
@@ -2551,11 +3227,11 @@ async function passedOutsideInputs(rendered: Record<string, unknown>, unitDir: s
 		const flags = varFlags(strings(extra.arguments));
 		for (const name of flags.vars) names.add(name);
 		varFiles.push(...flags.varFiles, ...strings(extra.required_var_files));
-		for (const file of strings(extra.optional_var_files)) if (await pathExists(path.resolve(unitDir, file))) varFiles.push(file);
+		for (const file of strings(extra.optional_var_files)) if (await pathExists(path.resolve(file))) varFiles.push(file);
 	}
 	for (const dir of new Set([moduleDir, unitDir])) varFiles.push(...await automaticVarFiles(dir));
 	for (const file of varFiles) {
-		const resolved = path.resolve(unitDir, file);
+		const resolved = path.resolve(file);
 		try {
 			for (const name of await varFileNames(resolved)) names.add(name);
 		} catch (error) {
@@ -2633,7 +3309,7 @@ async function checkInputs(filePath: string, workDir: string, unit: LoadedUnit, 
 	let ignored = new Set<string>();
 	try {
 		const render = await evaluator.renderUnit(filePath, content, workDir);
-		const rendered = asRecord(runtimeValueToPlain(render.config));
+		const rendered = terragruntConfigAsCty(render.config);
 		const unresolved = evaluator.unresolvedRenderFields()
 			.filter(entry => entry.field.startsWith('inputs.'))
 			.map(entry => entry.field.slice('inputs.'.length));
@@ -2674,6 +3350,8 @@ async function checkInputs(filePath: string, workDir: string, unit: LoadedUnit, 
  *   written, reporting nothing for what is computed from its secrets. Only
  *   `hcl validate --offline` sets it; Terragrunt fails on such a file.
  * @returns the problems found, empty when the configuration is valid.
+ * @throws DependencyDirNotFoundError for a `dependencies` path that is not a directory, which a run reports as it is
+ *   and `hcl validate` points at where it is written.
  */
 async function validateFile(
 	filePath: string,
@@ -2684,7 +3362,7 @@ async function validateFile(
 	readEncryptedSops: boolean
 ): Promise<DiagnosticOutput[]> {
 	const content = await fs.readFile(filePath, 'utf8');
-	if (filePath.endsWith('.json')) {
+	if (['terragrunt.stack.hcl.json', 'terragrunt.values.hcl.json'].includes(path.basename(filePath))) {
 		try { validateJSONShape(JSON.parse(content), path.basename(filePath)); return []; }
 		catch (error) {
 			return [{
@@ -2714,6 +3392,7 @@ async function validateFile(
 	// the unit will.
 	const evaluator = evaluatorFor({experiments, terraformCommand, skipOutputs, readEncryptedSops});
 	const result = await evaluator.evaluateUnit(filePath, content, workDir);
+	if (result.missingDependencies) throw result.missingDependencies;
 	// Without outputs, a value that needs a dependency's is unresolved, as is
 	// one computed from a secret read as written: neither is a fault in the
 	// configuration.
@@ -2775,15 +3454,62 @@ export function inOrder<R>(emit: (result: R) => void): (result: R, index: number
 	};
 }
 
+/**
+ * The string an expression gives with nothing to evaluate it against, as Terragrunt's literalPath reads it: a string,
+ * or a template of nothing but strings. Undefined for anything that needs a variable or a function.
+ */
+function constantString(node: any): string | undefined {
+	if (node.type === 'string_lit') return String(node.value);
+	if (node.type !== 'interpolated_string') return undefined;
+	let text = '';
+	for (const part of node.children ?? []) {
+		const value = part.type === 'interpolation' && part.children?.length === 1 ? constantString(part.children[0]) : constantString(part);
+		if (value === undefined) return undefined;
+		text += value;
+	}
+	return text;
+}
+
+/**
+ * What `hcl validate` reports for a unit whose `dependencies` paths are not all directories, as Terragrunt v1.2.2
+ * reports it: a diagnostic at each element of a `dependencies` list in the unit's own file that spells out a path
+ * that is not a directory, when those are as many as the paths the error names. A path that is computed, or that a
+ * file the unit includes declares, has nothing to point at, and the error is then reported as it is.
+ *
+ * @returns the diagnostics, or undefined when they would not account for every path the error names.
+ */
+async function pointAtMissingDependencies(filePath: string, error: DependencyDirNotFoundError): Promise<DiagnosticOutput[] | undefined> {
+	const content = await fs.readFile(filePath, 'utf8');
+	const unitDir = path.dirname(filePath);
+	const ast: any = parseHclSyntax(content, filePath, filePath);
+	const position = (at: {offset: number; line: number; column: number}) => ({line: at.line, column: at.column, byte: Buffer.byteLength(content.slice(0, at.offset), 'utf8')});
+	const diagnostics: DiagnosticOutput[] = [];
+	for (const block of ast.children ?? []) {
+		if (block.type !== 'block' || block.value !== 'dependencies') continue;
+		const attribute = (block.children ?? []).find((child: any) => child.type === 'attribute' && child.value === 'paths');
+		const list = attribute?.children?.find((child: any) => child.type !== 'attribute_identifier');
+		if (list?.type !== 'array_lit') continue;
+		for (const element of list.children ?? []) {
+			const written = constantString(element);
+			if (written === undefined) continue;
+			const native = written.split('/').join(path.sep);
+			if (await isDirectory(path.isAbsolute(native) ? native : path.join(unitDir, native))) continue;
+			diagnostics.push({
+				range: {filename: filePath, start: position(element.location.start), end: position(element.location.end)},
+				summary: 'Missing dependency',
+				detail: 'This directory does not exist.',
+				severity: 'error'
+			});
+		}
+	}
+	return diagnostics.length === error.dirs.length ? diagnostics : undefined;
+}
+
 async function dependencyOrderedFiles(files: string[]): Promise<string[]> {
 	const byDirectory = new Map<string, string>();
 	for (const file of files) byDirectory.set(path.dirname(await fs.realpath(file)), file);
 	const dependencies = new Map<string, string[]>();
 	for (const file of files) {
-		if (file.endsWith('.json')) {
-			dependencies.set(file, []);
-			continue;
-		}
 		const content = await fs.readFile(file, 'utf8');
 		const ast: any = parseHclSyntax(content, file, file);
 		const refs: string[] = [];
@@ -2833,26 +3559,20 @@ async function dependencyOrderedFiles(files: string[]): Promise<string[]> {
 	return result;
 }
 
-async function runHooks(rendered: Record<string, unknown>, hookName: 'before_hook' | 'after_hook' | 'error_hook', command: string, unitDir: string, workDir: string): Promise<void> {
-	const terraform = rendered.terraform;
-	if (!isRecord(terraform)) return;
-	const hooks = (terraform as Record<string, unknown>)[hookName];
-	if (!isRecord(hooks)) return;
-	for (const entry of Object.values(hooks as Record<string, unknown>)) {
-		if (!isRecord(entry)) throw new Error(`${hookName} entries must be objects`);
-		const hook = entry as Record<string, unknown>;
-		const commands = hook.commands;
-		if (!Array.isArray(commands) || !commands.every(item => typeof item === 'string')) throw new Error(`${hookName}.commands must be a list of strings`);
-		if (!(commands as string[]).includes(command)) continue;
-		if (hook.if !== undefined && hook.if !== true) continue;
-		const execute = hook.execute;
-		if (!Array.isArray(execute) || execute.length === 0 || !execute.every(item => typeof item === 'string')) throw new Error(`${hookName}.execute must be a non-empty list of strings`);
-		const requestedDir = typeof hook.working_dir === 'string' ? path.resolve(unitDir, hook.working_dir) : unitDir;
+async function runHooks(config: TerragruntConfig, hookName: 'before_hook' | 'after_hook' | 'error_hook', command: string, unitDir: string, workDir: string): Promise<void> {
+	const terraform = config.terraform;
+	if (!terraform) return;
+	const hooks: Array<Hook | ErrorHook> = hookName === 'before_hook' ? terraform.beforeHooks : hookName === 'after_hook' ? terraform.afterHooks : terraform.errorHooks;
+	for (const hook of hooks) {
+		if (!(hook.commands ?? []).includes(command)) continue;
+		if ('if' in hook && hook.if === false) continue;
+		const execute = hook.execute ?? [];
+		const requestedDir = hook.workingDir === undefined ? unitDir : path.resolve(unitDir, hook.workingDir);
 		const configuredDir = path.join(await fs.realpath(path.dirname(requestedDir)), path.basename(requestedDir));
 		const root = await fs.realpath(workDir);
 		const relative = path.relative(root, configuredDir);
 		if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`${hookName}.working_dir is outside the working directory`);
-		const result = spawnSync(String(execute[0]), (execute as string[]).slice(1), {cwd: configuredDir, stdio: 'inherit', shell: false});
+		const result = spawnSync(execute[0], execute.slice(1), {cwd: configuredDir, stdio: 'inherit', shell: false});
 		if (result.error) throw new Error(`Unable to execute ${hookName}: ${result.error.message}`);
 		if ((result.status ?? 1) !== 0) throw new Error(`${hookName} exited with status ${result.status ?? 1}`);
 	}
@@ -2884,6 +3604,28 @@ function consumeAllowPaths(argv: string[]): string[] {
 		remaining.push(argument);
 	}
 	return remaining;
+}
+
+/**
+ * Separates the `-var` and `-var-file` flags passed on to OpenTofu from the options of `hcl validate`, as Terragrunt
+ * does. `--var=` and `--var-file=` are read as their single-dash forms. A flag written as two words, `-var NAME=VALUE`
+ * or `-var-file PATH` with one or two dashes, is passed on with its value but sets nothing Terragrunt counts.
+ *
+ * @param argv the arguments after `hcl validate`.
+ * @returns the options of `hcl validate`, and the `-var=` and `-var-file=` flags in their single-dash form.
+ */
+export function splitVarArguments(argv: readonly string[]): { options: string[]; varArguments: string[] } {
+	const options: string[] = [];
+	const varArguments: string[] = [];
+	const twoWordFlags = new Set(['-var', '-var-file', '--var', '--var-file']);
+	for (let index = 0; index < argv.length; index++) {
+		const argument = argv[index];
+		const singleDash = argument.startsWith('--var=') || argument.startsWith('--var-file=') ? argument.slice(1) : argument;
+		if (singleDash.startsWith('-var=') || singleDash.startsWith('-var-file=')) varArguments.push(singleDash);
+		else if (twoWordFlags.has(argument)) index++;
+		else options.push(argument);
+	}
+	return { options, varArguments };
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -2948,10 +3690,10 @@ async function main(argv: string[]): Promise<number> {
 		return 0;
 	}
 	if (argv[0] !== 'hcl' || argv[1] !== 'validate') throw new Error('Unsupported command; use "tghclp hcl validate", "find", "list", "dag graph", or "info print"');
-	const isVarFlag = (argument: string) => argument.startsWith('-var=') || argument.startsWith('-var-file=');
-	const parsed = parseArgs(argv.slice(2).filter(argument => !isVarFlag(argument)));
+	const { options, varArguments } = splitVarArguments(argv.slice(2));
+	const parsed = parseArgs(options);
 	if (parsed === 'help') { console.log(usage()); return 0; }
-	const commandLineFlags = varFlags(argv.slice(2).filter(isVarFlag));
+	const commandLineFlags = varFlags(varArguments);
 	const commandLine = { vars: commandLineFlags.vars, varFiles: commandLineFlags.varFiles.map(file => path.resolve(file)) };
 	if (parsed.strict && !parsed.inputs) throw new Error('specifying --strict without --inputs is invalid');
 	if (parsed.ignoreIncludedInputs && !parsed.inputs) throw new Error('specifying --ignore-included-inputs without --inputs is invalid');
@@ -2971,18 +3713,20 @@ async function main(argv: string[]): Promise<number> {
 		}
 	};
 	// As Terragrunt does, a file that cannot be validated does not stop the others: its error is reported after every
-	// other file's findings.
+	// other file's findings. Dependencies paths that are not directories are findings where the unit spells them out.
 	const validate = async (file: string): Promise<FileValidation> => {
 		try {
 			return { findings: await validateFile(file, parsed.workingDir, parsed.experiments, 'validate', true, parsed.offline) };
 		} catch (error) {
-			return { findings: [], error };
+			const pointed = error instanceof DependencyDirNotFoundError ? await pointAtMissingDependencies(file, error) : undefined;
+			return pointed === undefined ? { findings: [], error } : { findings: pointed };
 		}
 	};
 	const validations = await mapLimited(files, os.availableParallelism(), validate, inOrder(validation => print(validation.findings)));
 	const diagnostics = validations.flatMap(validation => validation.findings);
 	if (parsed.inputs) {
-		const units = files.filter((file, index) => path.basename(file) === 'terragrunt.hcl' && validations[index].findings.length === 0 && validations[index].error === undefined);
+		const units = files.filter((file, index) =>
+			path.basename(file) === 'terragrunt.hcl' && validations[index].error === undefined && validations[index].findings.length === 0);
 		const loaded = await loadUnits(units, parsed.workingDir);
 		for (const unit of units) {
 			const findings = await checkInputs(unit, parsed.workingDir, loaded.get(unit)!, {
@@ -2997,8 +3741,8 @@ async function main(argv: string[]): Promise<number> {
 	}
 	const failures = diagnostics.filter(fails);
 	if (parsed.json) {
-		const output = parsed.showConfigPath ? [...new Set(failures.map(item => item.range.filename))] : diagnostics;
-		if (output.length > 0) process.stdout.write(`${JSON.stringify(output)}\n`);
+		if (!parsed.showConfigPath && diagnostics.length > 0) process.stdout.write(`${JSON.stringify(diagnostics)}\n`);
+		else if (parsed.showConfigPath && failures.length > 0) process.stdout.write(`${JSON.stringify([...new Set(failures.map(item => item.range.filename))])}\n`);
 	}
 	const errors = validations.filter(validation => validation.error !== undefined).map(validation => validation.error);
 	for (const error of errors) process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);

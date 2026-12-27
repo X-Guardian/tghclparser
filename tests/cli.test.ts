@@ -9,8 +9,26 @@ import {discoverConfigs} from '../src/cli';
 import {parseArgs} from '../src/cli';
 import {stackGenerate} from '../src/cli';
 import {inOrder, mapLimited} from '../src/cli';
+import {readRenderSettings} from '../src/cli';
 import {spawn, spawnSync} from 'node:child_process';
 import {createServer} from 'node:http';
+
+/** A position in a validate finding's range, one-based. */
+interface FindingPosition {
+	line: number;
+	column: number;
+}
+
+/**
+ * A finding of `hcl validate --json` as its file, where it starts and ends, and what it says.
+ *
+ * @param finding the finding.
+ * @returns the file, the start and end as `line:column`, and the detail.
+ */
+function findingAt(finding: {range: {filename: string; start: FindingPosition; end: FindingPosition}; detail: string}): string[] {
+	const at = (position: FindingPosition) => `${position.line}:${position.column}`;
+	return [finding.range.filename, at(finding.range.start), at(finding.range.end), finding.detail];
+}
 
 describe('CLI configuration discovery', function () {
 	this.timeout(10000);
@@ -152,13 +170,615 @@ describe('CLI configuration discovery', function () {
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
-	it('renders JSON configuration without dropping the authored structure', async () => {
+	it('renders a sensitive local as its value, as Terragrunt v1.2.2 does', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-sensitive-'));
+		await fs.writeFile(path.join(root, 'terragrunt.hcl'), 'locals {\n  secret = sensitive("s3cr3t")\n  revealed = nonsensitive(local.secret)\n}\n');
+		const cli = path.resolve('dist/cli.cjs');
+		const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', root], {encoding: 'utf8'});
+		expect(result.status).to.equal(0, result.stderr);
+		expect(result.stdout).to.contain('"locals":{"revealed":"s3cr3t","secret":"s3cr3t"}');
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('escapes JSON strings as Go does when rendering JSON', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-escape-'));
+		await fs.writeFile(path.join(root, 'terragrunt.hcl'), 'inputs = {\n  "<k>" = "<a> & b\\u2028c\\u2029"\n}\n');
+		const cli = path.resolve('dist/cli.cjs');
+		const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', root], {encoding: 'utf8'});
+		expect(result.status).to.equal(0, result.stderr);
+		// What Terragrunt v1.2.2 prints for the same inputs.
+		expect(result.stdout).to.contain('"inputs":{"\\u003ck\\u003e":"\\u003ca\\u003e \\u0026 b\\u2028c\\u2029"}');
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('renders a JSON configuration as the configuration Terragrunt decodes from it, and finds it by default', async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-json-'));
 		await fs.writeFile(path.join(root, 'terragrunt.hcl.json'), JSON.stringify({inputs: {region: 'eu-west-1'}, terraform: {source: './module'}}));
 		const cli = path.resolve('dist/cli.cjs');
-		const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', root, '--config', 'terragrunt.hcl.json'], {encoding: 'utf8'});
-		expect(result.status).to.equal(0, result.stderr);
-		expect(JSON.parse(result.stdout)).to.deep.equal({inputs: {region: 'eu-west-1'}, terraform: {source: './module'}});
+		// What Terragrunt v1.2.2 prints for the same file, by name and found on its own.
+		const expected = '{"dependencies":null,"dependency":{},"download_dir":"","feature":{},"generate":{},"iam_assume_role_duration":null,'
+			+ '"iam_assume_role_session_name":"","iam_role":"","iam_web_identity_token":"","inputs":{"region":"eu-west-1"},"locals":null,'
+			+ '"terraform":{"after_hook":{},"before_hook":{},"copy_terraform_lock_file":null,"error_hook":{},"exclude_from_copy":null,'
+			+ '"extra_arguments":{},"include_in_copy":null,"source":"./module"},"terraform_binary":"","terraform_version_constraint":"",'
+			+ '"terragrunt_version_constraint":""}\n';
+		for (const args of [['--config', 'terragrunt.hcl.json'], []]) {
+			const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', root, ...args], {encoding: 'utf8'});
+			expect(result.status).to.equal(0, result.stderr);
+			expect(result.stdout).to.equal(expected);
+		}
+		// And as HCL, which is what render prints when no format is asked for.
+		const hcl = spawnSync(process.execPath, [cli, 'render', '--working-dir', root], {encoding: 'utf8'});
+		expect(hcl.status).to.equal(0, hcl.stderr);
+		expect(hcl.stdout).to.equal('terraform {\n  source = "./module"\n}\ninputs = {\n  region = "eu-west-1"\n}\n');
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('renders HCL when no format is asked for, written as Terragrunt v1.2.2 writes it', async function () {
+		// Six renders, each a process of its own.
+		this.timeout(30000);
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-hcl-')));
+		for (const dir of ['unit', 'a', 'b']) await fs.mkdir(path.join(root, dir));
+		await fs.writeFile(path.join(root, 'unit', 'terragrunt.hcl'), [
+			'locals {',
+			'  shape = { "two words" = 2, one = 1.5, list = [true, null, "x"] }',
+			'}',
+			'terraform {',
+			'  source = "./module"',
+			'  extra_arguments "vars" {',
+			'    commands  = ["plan"]',
+			'    arguments = ["-var", "a=b"]',
+			'  }',
+			'  before_hook "hello" {',
+			'    commands = ["plan"]',
+			'    execute  = ["echo", "hi"]',
+			'  }',
+			'}',
+			'remote_state {',
+			'  backend      = "local"',
+			'  disable_init = true',
+			'  config = {',
+			'    path  = "state/terraform.tfstate"',
+			'    count = 3',
+			'  }',
+			'}',
+			'dependencies {',
+			'  paths = ["../a", "../b"]',
+			'}',
+			'generate "provider" {',
+			'  path      = "provider.tf"',
+			'  if_exists = "overwrite"',
+			'  contents  = "provider \\"aws\\" {\\n  region = \\"$${var.region}\\"\\n}\\n"',
+			'}',
+			'feature "flag" {',
+			'  default = 42',
+			'}',
+			'exclude {',
+			'  if      = false',
+			'  actions = ["plan"]',
+			'}',
+			'errors {',
+			'  retry "transient" {',
+			'    retryable_errors   = [".*timeout.*"]',
+			'    max_attempts       = 3',
+			'    sleep_interval_sec = 5',
+			'  }',
+			'  ignore "known" {',
+			'    ignorable_errors = [".*warning.*"]',
+			'    message          = "ignored"',
+			'    signals = {',
+			'      safe = true',
+			'    }',
+			'  }',
+			'}',
+			'terraform_binary = "tofu"',
+			'prevent_destroy  = true',
+			'iam_assume_role_duration = 3600',
+			'inputs = {',
+			'  text      = "tab\\tquote\\" back\\\\ dollar $${x} percent %%{y} nul\\u0000 nbsp\\u00a0 e\\u00e9 astral \\U0001F600 zw\\u200b"',
+			'  third     = 1 / 3',
+			'  tenth     = 0.1',
+			'  big       = 123456789012345678901234567890',
+			'  tiny      = 1e-20',
+			'  negative  = -2.5',
+			'  empty     = ""',
+			'  emptylist = []',
+			'  emptymap  = {}',
+			'  "a-b"     = "dash"',
+			'  "1abc"    = "digit"',
+			'  nested    = { inner = { deeper = [1, { k = "v" }] } }',
+			'}',
+			''
+		].join('\n'));
+		// What Terragrunt v1.2.2 prints for the same unit: each block in a fixed order, values written as hclwrite
+		// writes constants (keys in byte order, quoted when not identifiers, numbers in full, strings escaped).
+		const expected = [
+			'locals {',
+			'  shape = {',
+			'    list        = [true, null, "x"]',
+			'    one         = 1.5',
+			'    "two words" = 2',
+			'  }',
+			'}',
+			'terraform {',
+			'  source = "./module"',
+			'  extra_arguments "vars" {',
+			'    commands  = ["plan"]',
+			'    arguments = ["-var", "a=b"]',
+			'  }',
+			'  before_hook "hello" {',
+			'    commands = ["plan"]',
+			'    execute  = ["echo", "hi"]',
+			'  }',
+			'}',
+			'remote_state {',
+			'  backend      = "local"',
+			'  disable_init = true',
+			'  config = {',
+			'    count = 3',
+			'    path  = "state/terraform.tfstate"',
+			'  }',
+			'}',
+			'dependencies {',
+			'  paths = ["../a", "../b"]',
+			'}',
+			'generate "provider" {',
+			'  path        = "provider.tf"',
+			'  if_exists   = "overwrite"',
+			'  if_disabled = "skip"',
+			'  contents    = "provider \\"aws\\" {\\n  region = \\"$${var.region}\\"\\n}\\n"',
+			'}',
+			'feature "flag" {',
+			'  default = 42',
+			'}',
+			'exclude {',
+			'  actions = ["plan"]',
+			'  if      = false',
+			'}',
+			'errors {',
+			'  retry "transient" {',
+			'    max_attempts       = 3',
+			'    sleep_interval_sec = 5',
+			'    retryable_errors   = [".*timeout.*"]',
+			'  }',
+			'  ignore "known" {',
+			'    ignorable_errors = [".*warning.*"]',
+			'    message          = "ignored"',
+			'    signals = {',
+			'      safe = true',
+			'    }',
+			'  }',
+			'}',
+			'terraform_binary         = "tofu"',
+			'prevent_destroy          = true',
+			'iam_assume_role_duration = 3600',
+			'inputs = {',
+			'  "1abc"    = "digit"',
+			'  a-b       = "dash"',
+			'  big       = 123456789012345678901234567890',
+			'  empty     = ""',
+			'  emptylist = []',
+			'  emptymap  = {}',
+			'  negative  = -2.5',
+			'  nested = {',
+			'    inner = {',
+			'      deeper = [1, {',
+			'        k = "v"',
+			'      }]',
+			'    }',
+			'  }',
+			'  tenth = 0.1',
+			'  text  = "tab\\tquote\\" back\\\\ dollar $${x} percent %%{y} nul\\u0000 nbsp\\u00a0 eé astral 😀 zw\\u200b"',
+			`  third = 0.${'3'.repeat(154)}5`,
+			'  tiny  = 0.00000000000000000001',
+			'}',
+			''
+		].join('\n');
+		const cli = path.resolve('dist/cli.cjs');
+		const unit = path.join(root, 'unit');
+		for (const args of [[], ['--format', 'hcl'], ['--format=hcl']]) {
+			const result = spawnSync(process.execPath, [cli, 'render', '--working-dir', unit, ...args], {encoding: 'utf8'});
+			expect(result.status, result.stderr).to.equal(0);
+			expect(result.stdout, args.join(' ')).to.equal(expected);
+		}
+		// --json wins over --format hcl, given before it or after it.
+		for (const args of [['--json', '--format=hcl'], ['--format=hcl', '--json']]) {
+			const result = spawnSync(process.execPath, [cli, 'render', '--working-dir', unit, ...args], {encoding: 'utf8'});
+			expect(result.status, result.stderr).to.equal(0);
+			expect(JSON.parse(result.stdout).terraform_binary, args.join(' ')).to.equal('tofu');
+		}
+		const yaml = spawnSync(process.execPath, [cli, 'render', '--working-dir', unit, '--format', 'yaml'], {encoding: 'utf8'});
+		expect(yaml.status).to.equal(1);
+		expect(yaml.stderr).to.equal('invalid format: yaml\n');
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('takes the global flags after render, and hands get_terraform_cli_args() what Terragrunt v1.2.2 does', async function () {
+		// Five renders, each a process of its own.
+		this.timeout(30000);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-flags-'));
+		await fs.writeFile(path.join(root, 'terragrunt.hcl'), 'inputs = {\n  a = get_terraform_cli_args()\n}\n');
+		const cli = path.resolve('dist/cli.cjs');
+		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(TG|TERRAGRUNT)_/.test(name)));
+		const render = (args: string[], extra: Record<string, string> = {}) =>
+			spawnSync(process.execPath, [cli, 'render', '--working-dir', root, ...args], {encoding: 'utf8', env: {...env, ...extra}});
+		// What Terragrunt v1.2.2 prints for each: -no-color reaches OpenTofu's arguments from the flag or TG_NO_COLOR.
+		const plain = 'inputs = {\n  a = ["render"]\n}\n';
+		const noColor = 'inputs = {\n  a = ["render", "-no-color"]\n}\n';
+		const cases: [string[], Record<string, string>, string][] = [
+			[[], {}, plain],
+			[['--no-color', '--non-interactive', '--no-tips'], {}, noColor],
+			[['--no-color', '--no-color'], {}, noColor],
+			[[], {TG_NO_COLOR: 'true'}, noColor],
+			[['--no-color=false'], {TG_NO_COLOR: 'true'}, plain]
+		];
+		for (const [args, extra, expected] of cases) {
+			const result = render(args, extra);
+			expect(result.status, `${args.join(' ')} ${JSON.stringify(extra)}: ${result.stderr}`).to.equal(0);
+			expect(result.stdout, `${args.join(' ')} ${JSON.stringify(extra)}`).to.equal(expected);
+		}
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reads render\'s flags and the global ones, and their environment variables, as Terragrunt v1.2.2 does', () => {
+		const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(TG|TERRAGRUNT|TF)_/.test(name)));
+		const read = (argv: string[], env: Record<string, string> = {}) => readRenderSettings(argv, {...clean, ...env});
+		// Called directly: this is argument parsing, and a process per case would take seconds for nothing.
+		for (const argv of [
+			['--no-color', '--non-interactive', '--no-tips'], ['-no-color'], ['--no-color', '--no-color=false'],
+			['--log-level', 'debug'], ['--log-level', 'DEBUG'], ['--log-format', 'key-value'], ['--log-custom-format', '%msg'],
+			['--log-disable'], ['--log-show-abs-paths'], ['--experiment', 'symlinks'], ['--experiment', 'symlinks', '--experiment', 'symlinks'],
+			['--experiment-mode'], ['--strict-mode'], ['--strict-control', 'deprecated-env-vars'], ['--no-tip', 'debugging-docs'],
+			['--profile-dir', 'prof'], ['--working-dir', '.'], ['--json', '--format=hcl'], ['--help'], ['-h'], ['-v']
+		]) {
+			expect(() => read(argv), argv.join(' ')).to.not.throw();
+		}
+		// Each refused with what Terragrunt v1.2.2 says.
+		for (const [argv, message] of [
+			[['--log-level', 'nope'], 'invalid value "nope" for flag -log-level: invalid level "nope", supported levels: stderr, stdout, error, warn, info, debug, trace'],
+			[['--log-level', 'info', '--log-level', 'nope'], 'invalid value "nope" for flag -log-level: invalid level "nope"'],
+			[['--log-level', 'info', '--log-level', 'info'], 'invalid value "info" for flag -log-level: setting the flag multiple times'],
+			[['--log-format', 'nope'], 'invalid value "nope" for flag -log-format: available values: '],
+			[['--experiment', 'nope'], 'invalid value "nope" for flag -experiment: allowed experiment(s): base64gzip-compat, browse-tui, deep-merge,'],
+			[['--strict-control', 'nope'], 'invalid value "nope" for flag -strict-control: allowed control(s): bare-include, cas-source-inside-stack,'],
+			[['--no-tip', 'foo'], 'invalid value "foo" for flag -no-tip: invalid tip suppression requested for `--no-tip`: \'foo\'; valid tip(s) for suppression: debugging-docs,'],
+			[['--non-interactive', '--non-interactive'], 'invalid boolean flag non-interactive: setting the flag multiple times'],
+			[['--no-tips', '--no-tips=false'], 'invalid boolean value "false" for -no-tips: setting the flag multiple times'],
+			[['--help', '-h'], 'invalid boolean flag h: setting the flag multiple times'],
+			[['--json', '--json'], 'invalid boolean flag json: setting the flag multiple times'],
+			[['--no-color=maybe'], 'invalid boolean value "maybe" for -no-color: must be one of: "0", "1", "f", "t", "false", "true"'],
+			[['--profile-cpu'], 'flag needs an argument: -profile-cpu'],
+			[['--bogus'], 'flag provided but not defined: -bogus'],
+			[['--terragrunt-no-color'], 'flag provided but not defined: -terragrunt-no-color'],
+			[['---no-color'], 'bad flag syntax: ---no-color']
+		] as [string[], string][]) {
+			expect(() => read(argv), argv.join(' ')).to.throw(message);
+		}
+
+		// The environment sets a flag the command line does not, and its value is checked even when the command line
+		// sets the flag.
+		expect(read([], {TG_NO_COLOR: 'true'}).switchOf('no-color')).to.equal(true);
+		expect(read(['--no-color=false'], {TG_NO_COLOR: 'true'}).switchOf('no-color')).to.equal(false);
+		expect(read([], {TG_NO_COLOR: ''}).switchOf('no-color')).to.equal(false);
+		expect(() => read(['--log-level', 'info'], {TG_LOG_LEVEL: 'nope'})).to.throw('invalid value "nope" for env var TG_LOG_LEVEL: invalid level "nope"');
+		expect(() => read([], {TG_NO_COLOR: 'maybe'})).to.throw('invalid value "maybe" for env var TG_NO_COLOR: must be one of:');
+		expect(() => read([], {TG_EXPERIMENT: 'symlinks,nope'})).to.throw('invalid value "nope" for env var TG_EXPERIMENT: allowed experiment(s):');
+		expect(() => read([], {TF_INPUT: 'maybe'})).to.throw('invalid value "maybe" for env var TF_INPUT');
+		expect(read([], {TF_INPUT: 'false'}).switchOf('non-interactive')).to.equal(true);
+		// An experiment is enabled by the environment and the command line both.
+		expect(read(['--experiment', 'symlinks'], {TG_EXPERIMENT: 'deep-merge'}).valuesOf('experiment')).to.deep.equal(['deep-merge', 'symlinks']);
+		// TG_JSON asks for JSON whatever its value, as --json does.
+		expect(read([], {TG_JSON: 'false'}).given('json')).to.equal(true);
+		expect(read([], {TG_FORMAT: 'json'}).valuesOf('format')).to.deep.equal(['json']);
+		expect(read(['--format', 'hcl'], {TG_FORMAT: 'json'}).valuesOf('format')).to.deep.equal(['hcl']);
+
+		// A deprecated name is read with a warning, and refused under strict mode or a strict control against it.
+		const warnings: string[] = [];
+		const error = console.error;
+		console.error = (message: string) => { warnings.push(message); };
+		try {
+			expect(read([], {TERRAGRUNT_NO_COLOR: 'true'}).switchOf('no-color')).to.equal(true);
+			expect(read([], {TG_RENDER_FORMAT: 'json'}).valuesOf('format')).to.deep.equal(['json']);
+			// Neither when the current name or the command line sets the flag.
+			read([], {TERRAGRUNT_NO_COLOR: 'true', TG_NO_COLOR: 'false'});
+			read(['--no-color'], {TERRAGRUNT_NO_COLOR: 'true'});
+			read(['--experiment', 'block-iteration']);
+		} finally {
+			console.error = error;
+		}
+		expect(warnings).to.deep.equal([
+			'The `TERRAGRUNT_NO_COLOR` environment variable is deprecated and will be removed in a future version of Terragrunt. Use `TG_NO_COLOR=true` instead.',
+			'The `TG_RENDER_FORMAT` environment variable is deprecated and will be removed in a future version of Terragrunt. Use `TG_FORMAT=json` instead.',
+			'The following experiment(s) are already completed: block-iteration. Please remove any completed experiments, as setting them no longer does anything. For a list of all ongoing experiments, and the outcomes of previous experiments, see https://docs.terragrunt.com/reference/experiments'
+		]);
+		const refused = 'The `TERRAGRUNT_NO_COLOR` environment variable is no longer supported. Use `TG_NO_COLOR=true` instead.';
+		expect(() => read(['--strict-mode'], {TERRAGRUNT_NO_COLOR: 'true'})).to.throw(refused);
+		expect(() => read(['--strict-control', 'terragrunt-prefix-env-vars'], {TERRAGRUNT_NO_COLOR: 'true'})).to.throw(refused);
+		expect(() => read([], {TG_STRICT_CONTROL: 'deprecated-env-vars', TERRAGRUNT_NO_COLOR: 'true'})).to.throw(refused);
+		expect(() => read(['--strict-control', 'legacy-logs'], {TERRAGRUNT_JSON_LOG: 'json'})).to.throw('The `TERRAGRUNT_JSON_LOG` environment variable is no longer supported. Use `TG_LOG_FORMAT=json` instead.');
+	});
+
+	it('refuses what render does not carry out rather than ignoring it', async function () {
+		// Four renders, each a process of its own.
+		this.timeout(30000);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-refused-'));
+		await fs.writeFile(path.join(root, 'terragrunt.hcl'), 'inputs = {}\n');
+		const cli = path.resolve('dist/cli.cjs');
+		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(TG|TERRAGRUNT)_/.test(name)));
+		// --filter and TG_FILTER turn render into render --all in Terragrunt v1.2.2, which tghclp does not carry out.
+		for (const [args, extra, message] of [
+			[['--write'], {}, 'tghclp render does not support --write'],
+			[['--json-out', 'out.json'], {}, 'tghclp render does not support --out'],
+			[['--all'], {}, 'tghclp render does not support --all'],
+			[['--filter', './app'], {}, 'tghclp render does not support --filter'],
+			[[], {TG_FILTER: './app'}, 'tghclp render does not support --filter']
+		] as [string[], Record<string, string>, string][]) {
+			const result = spawnSync(process.execPath, [cli, 'render', '--working-dir', root, ...args], {encoding: 'utf8', env: {...env, ...extra}});
+			expect(result.status, args.join(' ')).to.equal(1);
+			expect(result.stderr, args.join(' ')).to.equal(`${message}\n`);
+		}
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reads run\'s flags and their environment variables in render, as Terragrunt v1.2.2 does', () => {
+		const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(TG|TERRAGRUNT|TF)_/.test(name)));
+		const read = (argv: string[], env: Record<string, string> = {}) => readRenderSettings(argv, {...clean, ...env});
+		// Every flag Terragrunt v1.2.2's render takes from run, each taken without a word.
+		for (const argv of [
+			['--out-dir', 'x', '--json-out-dir', 'y', '--graph-root', 'z', '--no-stack-generate', '--no-auto-init', '--no-auto-retry',
+				'--no-auto-approve', '--no-auto-provider-cache-dir', '--no-hooks', '--no-dependency-outputs', '--download-dir', 'dd',
+				'--source-update', '--inputs-debug', '--use-partial-parse-config-cache', '--version-manager-file-name', 'a',
+				'--version-manager-file-name', 'b', '--no-dependency-fetch-output-from-state', '--tf-forward-stdout', '--destroy-dependencies-check'],
+			['--provider-cache-dir', 'p', '--provider-cache-token', 't', '--provider-cache-hostname', 'h', '--provider-cache-registry-names', 'r',
+				'--no-discovery-auth-provider-cmd', '--summary-disable', '--summary-per-unit', '--report-file', 'r.json', '--report-format', 'json',
+				'--report-schema-file', 's.json', '--provider-cache', '--provider-cache-port', '0x1F90'],
+			['--backend-bootstrap', '--backend-require-bootstrap', '--disable-bucket-update', '--fail-fast', '--iam-assume-role', 'arn:x',
+				'--iam-assume-role-duration', '100', '--iam-assume-role-session-name', 'n', '--iam-assume-role-web-identity-token', 't',
+				'--queue-ignore-errors', '--queue-ignore-dag-order', '--parallelism', '3', '--no-cas', '--cas-clone-depth=-1',
+				'--filter-allow-destroy', '--discovery-boundary', 'b', '--filters-file', 'nofile', '--no-filters-file', '--filter-affected'],
+			['--engine-cache-path', 'e', '--engine-skip-check', '--engine-log-level', 'debug', '--no-engine', '--queue-excludes-file', 'nofile',
+				'--queue-include-units-reading', 'f', '--queue-include-external', '--queue-exclude-dir', 'd', '--queue-include-dir', 'd',
+				'--experimental-engine', '--auth-provider-cmd', 'get-credentials --profile x'],
+			['--feature', 'a=1', '--feature', 'b=2', '--feature', '=x', '--feature', 'c=', '--source', '/s', '--tf-path', 'tofu', '--config', 'terragrunt.hcl'],
+			['--source-map', 'git::https://x.com/a?ref=v1=../local', '--source-map', 'a=b', '--source-map', 'a=c'],
+			['--cas-offline', '--cas-probe-ttl', '1h30m', '--experiment', 'offline-cas'], ['--cas-refresh', '--experiment', 'offline-cas'],
+			['--dependency-fetch-output-from-state=false', '--strict-mode'], ['a', '--source', 'x', '--no-hooks']
+		]) {
+			expect(() => read(argv), argv.join(' ')).to.not.throw();
+		}
+		// Each refused with what Terragrunt v1.2.2 says.
+		for (const [argv, message] of [
+			[['--cas-offline'], '--cas-offline requires the \'offline-cas\' experiment to be enabled (e.g., --experiment=offline-cas)'],
+			[['--cas-refresh'], '--cas-refresh requires the \'offline-cas\' experiment to be enabled (e.g., --experiment=offline-cas)'],
+			[['--cas-probe-ttl', '10m'], '--cas-probe-ttl requires the \'offline-cas\' experiment to be enabled (e.g., --experiment=offline-cas)'],
+			[['--cas-offline', '--cas-refresh', '--experiment', 'offline-cas'], 'Using the `--cas-offline` and `--cas-refresh` flags simultaneously is not supported: offline mode answers from the persisted probe cache that refresh ignores.'],
+			[['--provider-cache-port', 'nope'], 'invalid value "nope" for flag -provider-cache-port: must be 32-bit integer'],
+			[['--parallelism', '0'], 'invalid value "0" for flag -parallelism: must be positive'],
+			[['--parallelism', 'x'], 'invalid value "x" for flag -parallelism: must be 32-bit integer'],
+			[['--cas-clone-depth', 'x'], 'invalid value "x" for flag -cas-clone-depth: must be 32-bit integer'],
+			[['--cas-probe-ttl', 'x'], 'invalid value "x" for flag -cas-probe-ttl: time: invalid duration "x"'],
+			[['--cas-probe-ttl', '1d', '--experiment', 'offline-cas'], 'invalid value "1d" for flag -cas-probe-ttl: time: unknown unit "d" in duration "1d"'],
+			[['--cas-probe-ttl', '1', '--experiment', 'offline-cas'], 'invalid value "1" for flag -cas-probe-ttl: time: missing unit in duration "1"'],
+			[['--cas-probe-ttl', '-1s', '--experiment', 'offline-cas'], 'invalid value "-1s" for flag -cas-probe-ttl: must not be negative'],
+			[['--iam-assume-role-duration', 'x'], 'invalid value "x" for flag -iam-assume-role-duration: must be 64-bit integer'],
+			[['--report-format', 'xml'], 'invalid value "xml" for flag -report-format: unsupported report format: xml'],
+			[['--feature', 'novalue'], 'invalid value "novalue" for flag -feature: invalid key-value pair, expected format KEY=VALUE, got novalue.'],
+			[['--feature', 'a=b=c'], 'invalid value "a=b=c" for flag -feature: invalid key-value pair, expected format KEY=VALUE, got a=b=c.'],
+			[['--feature='], 'invalid value "" for flag -feature: invalid key-value pair, expected format KEY=VALUE, got .'],
+			[['--source-map', 'novalue'], 'invalid value "novalue" for flag -source-map: invalid key-value pair, expected format KEY=VALUE, got novalue.'],
+			[['--tf-path'], 'flag needs an argument: -tf-path'],
+			[['--tf-path', 'a', '--tf-path', 'b'], 'invalid value "b" for flag -tf-path: setting the flag multiple times'],
+			[['--no-hooks='], 'invalid boolean value "" for -no-hooks: must be one of: "0", "1", "f", "t", "false", "true"'],
+			[['--terragrunt-source', '/s'], 'flag provided but not defined: -terragrunt-source'],
+			[['--input=false'], 'flag provided but not defined: -input'],
+			[['--queue-exclude-dir', '[[['], 'unexpected end of input'],
+			[['--queue-include-dir', 'a{'], 'unsupported empty or unclosed {} group in glob pattern'],
+			[['--queue-include-units-reading', '[[['], 'unexpected end of input'],
+			// Terragrunt drops an empty argument, so the flag before it has no value.
+			[['--log-level', ''], 'flag needs an argument: -log-level'],
+			[['--source', ''], 'flag needs an argument: -source'],
+			[['--version-manager-file-name', ''], 'flag needs an argument: -version-manager-file-name']
+		] as [string[], string][]) {
+			expect(() => read(argv), argv.join(' ')).to.throw(message);
+		}
+		for (const [env, message] of [
+			[{TG_PARALLELISM: '0'}, 'invalid value "0" for env var TG_PARALLELISM: must be positive'],
+			[{TG_PROVIDER_CACHE_PORT: 'x'}, 'invalid value "x" for env var TG_PROVIDER_CACHE_PORT: must be 32-bit integer'],
+			[{TG_NO_AUTO_RETRY: 'maybe'}, 'invalid value "maybe" for env var TG_NO_AUTO_RETRY: must be one of: "0", "1", "f", "t", "false", "true"'],
+			[{TERRAGRUNT_AUTO_INIT: 'maybe'}, 'invalid value "maybe" for env var TERRAGRUNT_AUTO_INIT: must be one of: "0", "1", "f", "t", "false", "true"'],
+			[{TG_IAM_ASSUME_ROLE_DURATION: 'x'}, 'invalid value "x" for env var TG_IAM_ASSUME_ROLE_DURATION: must be 64-bit integer'],
+			[{TG_REPORT_FORMAT: 'xml'}, 'invalid value "xml" for env var TG_REPORT_FORMAT: unsupported report format: xml'],
+			[{TG_FEATURE: 'a'}, 'invalid value "a" for env var TG_FEATURE: invalid key-value pair, expected format KEY=VALUE, got a.'],
+			[{TG_FEATURE: 'a=b=c'}, 'invalid value "a=b=c" for env var TG_FEATURE: invalid key-value pair, expected format KEY=VALUE, got a=b=c.']
+		] as [Record<string, string>, string][]) {
+			expect(() => read([], env), JSON.stringify(env)).to.throw(message);
+		}
+
+		// What render carries out of them: an empty argument dropped and the rest trimmed, the command line over the
+		// environment, a map's entries trimmed, and the arguments that are not flags.
+		expect(read(['--source', '', 'plan']).valuesOf('source')).to.deep.equal(['plan']);
+		expect(read([' a ', '', 'b']).positional).to.deep.equal(['a', 'b']);
+		expect(read([], {TG_SOURCE: '/s'}).valuesOf('source')).to.deep.equal(['/s']);
+		expect(read([], {TG_SOURCE: ''}).given('source')).to.equal(false);
+		expect(read(['--feature', ' a = 1 ', '--feature', 'b=2'], {TG_FEATURE: 'c=3'}).entriesOf('feature')).to.deep.equal(new Map([['a', '1'], ['b', '2']]));
+		expect(read([], {TG_FEATURE: 'a=1,b=2'}).entriesOf('feature')).to.deep.equal(new Map([['a', '1'], ['b', '2']]));
+		expect(read(['--source-map', 'git::https://x.com/a?ref=v1=../local']).entriesOf('source-map')).to.deep.equal(new Map([['git::https://x.com/a?ref=v1', '../local']]));
+		expect(read(['--auth-provider-cmd', 'get-credentials --profile x']).valuesOf('auth-provider-cmd')).to.deep.equal(['get-credentials --profile x']);
+
+		// A deprecated variable is read with a warning that gives its value as the flag holds it, and the deprecated
+		// flags are taken with a warning; neither when the command line sets the flag or the current name is set.
+		const warnings: string[] = [];
+		const error = console.error;
+		console.error = (message: string) => { warnings.push(message); };
+		try {
+			expect(read([], {TERRAGRUNT_FEATURE: 'b=2,a=1'}).entriesOf('feature')).to.deep.equal(new Map([['b', '2'], ['a', '1']]));
+			read([], {TERRAGRUNT_SOURCE_UPDATE: '1'});
+			read([], {TERRAGRUNT_PARALLELISM: '07'});
+			read([], {TERRAGRUNT_PROVIDER_CACHE_REGISTRY_NAMES: 'r1,r2'});
+			read([], {TERRAGRUNT_MODULES_THAT_INCLUDE: 'f'});
+			read([], {TERRAGRUNT_INCLUDE_MODULE_PREFIX: 'true'});
+			read([], {TERRAGRUNT_EXPERIMENT: 'symlinks'});
+			read([], {TERRAGRUNT_NO_COLOR: '1'});
+			expect(read([], {TERRAGRUNT_TFPATH: '/x/tofu'}).valuesOf('tf-path')).to.deep.equal(['/x/tofu']);
+			expect(read([], {TERRAGRUNT_DOWNLOAD: 'dd'}).valuesOf('download-dir')).to.deep.equal(['dd']);
+			for (const flag of ['dependency-fetch-output-from-state', 'disable-command-validation', 'no-destroy-dependencies-check',
+				'queue-exclude-external', 'queue-strict-include']) read([`--${flag}`]);
+			read(['--units-that-include', 'f', '--units-that-include', 'g']);
+			read(['--strict-control', 'deprecated-flags', '--dependency-fetch-output-from-state']);
+			// Neither of these is warned about.
+			read(['--source', '/t'], {TERRAGRUNT_SOURCE: '/s'});
+			read([], {TERRAGRUNT_TFPATH: 'x', TG_TF_PATH: 'y'});
+			read(['--strict-mode'], {TERRAGRUNT_AUTO_RETRY: 'true', TERRAGRUNT_AUTO_INIT: 'false', TERRAGRUNT_AUTO_APPROVE: 'false'});
+		} finally {
+			console.error = error;
+		}
+		const dependencyFetch = 'The `--dependency-fetch-output-from-state` flag is deprecated. Dependency outputs are read from state by default as of v1.2.0. Remove the flag, or use --no-dependency-fetch-output-from-state to opt out.';
+		const unitsThatInclude = 'The `--units-that-include` flag is deprecated and will be removed in a future version of Terragrunt. Use `--filter=\'reading=<path>\'` to include units that include or read the specified configuration.';
+		const deprecatedVariable = (name: string, replacement: string) => `The \`${name}\` environment variable is deprecated and will be removed in a future version of Terragrunt. Use \`${replacement}\` instead.`;
+		expect(warnings).to.deep.equal([
+			deprecatedVariable('TERRAGRUNT_FEATURE', 'TG_FEATURE=a=1,b=2'),
+			deprecatedVariable('TERRAGRUNT_SOURCE_UPDATE', 'TG_SOURCE_UPDATE=true'),
+			deprecatedVariable('TERRAGRUNT_PARALLELISM', 'TG_PARALLELISM=7'),
+			deprecatedVariable('TERRAGRUNT_PROVIDER_CACHE_REGISTRY_NAMES', 'TG_PROVIDER_CACHE_REGISTRY_NAMES=r1,r2,r1,r2'),
+			deprecatedVariable('TERRAGRUNT_MODULES_THAT_INCLUDE', 'TG_UNITS_THAT_INCLUDE=f,f'),
+			unitsThatInclude,
+			deprecatedVariable('TERRAGRUNT_INCLUDE_MODULE_PREFIX', 'TG_TF_FORWARD_STDOUT=true'),
+			deprecatedVariable('TERRAGRUNT_EXPERIMENT', 'TG_EXPERIMENT=symlinks,symlinks'),
+			deprecatedVariable('TERRAGRUNT_NO_COLOR', 'TG_NO_COLOR=true'),
+			deprecatedVariable('TERRAGRUNT_TFPATH', 'TG_TF_PATH=/x/tofu'),
+			deprecatedVariable('TERRAGRUNT_DOWNLOAD', 'TG_DOWNLOAD_DIR=dd'),
+			dependencyFetch,
+			'The `--disable-command-validation` flag is deprecated and will be removed in a future version of Terragrunt. Command validation has been removed entirely, and you can pass any command to `terragrunt run`.',
+			'The `--no-destroy-dependencies-check` flag is deprecated and will be removed in a future version of Terragrunt. This flag is now ignored. Use `--destroy-dependencies-check` to enable dependency checks during destroy operations.',
+			'The `--queue-exclude-external` flag is deprecated and will be removed in a future version of Terragrunt. External dependencies are now excluded by default.',
+			'The `--queue-strict-include` flag is deprecated and will be removed in a future version of Terragrunt. The behavior of Terragrunt when using `--queue-strict-include` is now the default behavior.',
+			unitsThatInclude,
+			dependencyFetch
+		]);
+		// Refused under strict mode or the flag's own strict control, and a deprecated variable before the flag it sets.
+		expect(() => read(['--strict-mode', '--dependency-fetch-output-from-state'])).to.throw('The `--dependency-fetch-output-from-state` flag is no longer supported. Dependency outputs are read from state by default as of v1.2.0. Remove the flag, or use --no-dependency-fetch-output-from-state to opt out.');
+		expect(() => read(['--units-that-include', 'f', '--strict-control', 'units-that-include'])).to.throw('The `--units-that-include` flag is no longer supported. Use `--filter=\'reading=<path>\'` to include units that include or read the specified configuration.');
+		expect(() => read(['--strict-mode', '--queue-exclude-external'])).to.throw('The `--queue-exclude-external` flag is no longer supported. External dependencies are now excluded by default. Use --queue-include-external to include them.');
+		expect(() => read(['--strict-mode'], {TERRAGRUNT_FEATURE: 'a=1'})).to.throw('The `TERRAGRUNT_FEATURE` environment variable is no longer supported. Use `TG_FEATURE=a=1` instead.');
+		expect(() => read(['--strict-control', 'legacy-logs'], {TERRAGRUNT_INCLUDE_MODULE_PREFIX: 'true'})).to.throw('The `TERRAGRUNT_INCLUDE_MODULE_PREFIX` environment variable is no longer supported. Use `TG_TF_FORWARD_STDOUT=true` instead.');
+		expect(() => read(['--strict-mode'], {TERRAGRUNT_FETCH_DEPENDENCY_OUTPUT_FROM_STATE: 'true'})).to.throw('The `TERRAGRUNT_FETCH_DEPENDENCY_OUTPUT_FROM_STATE` environment variable is no longer supported. Use `TG_DEPENDENCY_FETCH_OUTPUT_FROM_STATE=true` instead.');
+		expect(() => read(['--strict-control', 'deprecated-env-vars'], {TERRAGRUNT_IGNORE_EXTERNAL_DEPENDENCIES: 'true'})).to.throw('The `TERRAGRUNT_IGNORE_EXTERNAL_DEPENDENCIES` environment variable is no longer supported. Use `TG_QUEUE_EXCLUDE_EXTERNAL=true` instead.');
+	});
+
+	it('hands get_terraform_cli_args() render\'s arguments as Terragrunt v1.2.2\'s iacargs model orders them, and get_terragrunt_source_cli_flag() the source', async function () {
+		// A render per case, each a process of its own.
+		this.timeout(60000);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-iacargs-'));
+		await fs.writeFile(path.join(root, 'terragrunt.hcl'), 'inputs = {\n  args = get_terraform_cli_args()\n  src  = get_terragrunt_source_cli_flag()\n}\n');
+		const cli = path.resolve('dist/cli.cjs');
+		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(TG|TERRAGRUNT)_/.test(name)));
+		const printed = (args: string, source = '') => `inputs = {\n  args = ${args}\n  src  = "${source}"\n}\n`;
+		// What Terragrunt v1.2.2 prints for each.
+		const cases: [string[], Record<string, string>, string][] = [
+			[[], {}, printed('["render"]')],
+			[['plan'], {}, printed('["render", "plan"]')],
+			[['a', 'b', '--', 'c', '--d'], {}, printed('["render", "-d", "a", "b", "c"]')],
+			[['--', 'a', '--', 'b'], {}, printed('["render", "-", "a", "b"]')],
+			[['a', '--no-color', '--', '-no-color'], {}, printed('["render", "-no-color", "a"]')],
+			[['--', '--no-color'], {}, printed('["render", "-no-color"]')],
+			[['state', 'show', 'a', '--no-color'], {}, printed('["render", "show", "-no-color", "state", "a"]')],
+			[['--download-dir', '/tmp/dd', '--source', '/some/src', '--feature', 'f=5', 'a', '--no-color', '--', '-var', 'x=1', 'b'], {},
+				printed('["render", "-var", "x=1", "-no-color", "a", "b"]', '/some/src')],
+			[['a', '--source', 'x'], {}, printed('["render", "a"]', 'x')],
+			[['--source', '', 'plan'], {}, printed('["render"]', 'plan')],
+			[[], {TG_SOURCE: '/s'}, printed('["render"]', '/s')],
+			[['--source', '/t'], {TERRAGRUNT_SOURCE: '/s'}, printed('["render"]', '/t')]
+		];
+		for (const [args, extra, expected] of cases) {
+			const result = spawnSync(process.execPath, [cli, 'render', '--working-dir', root, ...args], {encoding: 'utf8', env: {...env, ...extra}});
+			expect(result.status, `${args.join(' ')} ${JSON.stringify(extra)}: ${result.stderr}`).to.equal(0);
+			expect(result.stdout, `${args.join(' ')} ${JSON.stringify(extra)}`).to.equal(expected);
+			expect(result.stderr, `${args.join(' ')} ${JSON.stringify(extra)}`).to.equal('');
+		}
+		const deprecated = spawnSync(process.execPath, [cli, 'render', '--working-dir', root], {encoding: 'utf8', env: {...env, TERRAGRUNT_SOURCE: '/s'}});
+		expect(deprecated.stdout).to.equal(printed('["render"]', '/s'));
+		expect(deprecated.stderr).to.equal('The `TERRAGRUNT_SOURCE` environment variable is deprecated and will be removed in a future version of Terragrunt. Use `TG_SOURCE=/s` instead.\n');
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reads the filter files render\'s run flags name, and refuses a bad query in them with Terragrunt v1.2.2\'s diagnostic', async function () {
+		// A render per case, each a process of its own.
+		this.timeout(30000);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-filters-'));
+		await fs.writeFile(path.join(root, 'terragrunt.hcl'), 'inputs = {\n  a = 1\n}\n');
+		await fs.writeFile(path.join(root, '.terragrunt-filters'), '# comment\n\n[[[bad\n');
+		await fs.writeFile(path.join(root, 'good-filters'), './ok\n');
+		const cli = path.resolve('dist/cli.cjs');
+		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(TG|TERRAGRUNT)_/.test(name)));
+		const render = (args: string[], extra: Record<string, string> = {}) =>
+			spawnSync(process.execPath, [cli, 'render', '--working-dir', root, ...args], {encoding: 'utf8', env: {...env, ...extra}});
+		// What Terragrunt v1.2.2 prints, without its log prefix: the queries of the excludes file, each negated, come
+		// before those of the filters file, and each after the first is named by its place.
+		const unclosed = (place: string) => [
+			'Filter parsing error: Unclosed Git filter expression',
+			` --> --filter${place} '[[[bad'`,
+			'',
+			'     [[[bad',
+			'     ^ This Git-based expression is missing a closing \']\'',
+			'',
+			'  hint: Git-based expressions require surrounding references with \'[]\'. Did you mean \'[[[bad]\'?',
+			''
+		].join('\n');
+		const missingTarget = [
+			'Filter parsing error: Unexpected end of input',
+			' --> --filter \'![[[bad\'',
+			'',
+			'     ![[[bad',
+			'            ^ Missing target expression for \'!\' operator',
+			''
+		].join('\n');
+		for (const [args, extra, stderr] of [
+			[[], {}, `${unclosed('')}\n`],
+			[['--filters-file', '.terragrunt-filters'], {}, `${unclosed('')}\n`],
+			[['--queue-excludes-file', '.terragrunt-filters'], {}, `${missingTarget}\n${unclosed('[1]')}\n`]
+		] as [string[], Record<string, string>, string][]) {
+			const result = render(args, extra);
+			expect(result.status, args.join(' ')).to.equal(1);
+			expect(result.stdout, args.join(' ')).to.equal('');
+			expect(result.stderr, args.join(' ')).to.equal(stderr);
+		}
+		for (const [args, extra] of [
+			[['--no-filters-file'], {}],
+			[['--filters-file', 'good-filters'], {}],
+			[[], {TG_FILTERS_FILE: 'good-filters'}],
+			[[], {TG_NO_FILTERS_FILE: 'true'}]
+		] as [string[], Record<string, string>][]) {
+			const result = render(args, extra);
+			expect(result.status, `${args.join(' ')} ${JSON.stringify(extra)}: ${result.stderr}`).to.equal(0);
+			expect(result.stdout).to.equal('inputs = {\n  a = 1\n}\n');
+		}
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reads a dependency\'s outputs with the --tf-path executable, relative to the working directory, and not at all under --no-dependency-outputs, as Terragrunt v1.2.2 does', async function () {
+		// A render per case, each a process of its own.
+		this.timeout(30000);
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-tf-path-')));
+		for (const dir of ['app', 'vpc']) await fs.mkdir(path.join(root, dir));
+		await fs.writeFile(path.join(root, 'vpc', 'main.tf'), 'output "id" {\n  value = "x"\n}\n');
+		await fs.writeFile(path.join(root, 'vpc', 'terragrunt.hcl'), '');
+		await fs.writeFile(path.join(root, 'app', 'terragrunt.hcl'), 'dependency "vpc" {\n  config_path = "../vpc"\n  mock_outputs = { id = "mock" }\n}\ninputs = {\n  id = dependency.vpc.outputs.id\n}\n');
+		// An OpenTofu that has applied the dependency.
+		await fs.writeFile(path.join(root, 'fake-tofu'), '#!/bin/sh\ncase "$*" in\n  *output*) echo \'{"id":{"sensitive":false,"type":"string","value":"real"}}\' ;;\nesac\nexit 0\n', {mode: 0o755});
+		const cli = path.resolve('dist/cli.cjs');
+		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(TG|TERRAGRUNT)_/.test(name)));
+		const app = path.join(root, 'app');
+		const printed = (id: string) => `dependency "vpc" {\n  config_path = "../vpc"\n  mock_outputs = {\n    id = "mock"\n  }\n}\ninputs = {\n  id = "${id}"\n}\n`;
+		// What Terragrunt v1.2.2 prints for each.
+		for (const [args, extra, id] of [
+			[['--tf-path', path.join(root, 'fake-tofu')], {}, 'real'],
+			[['--tf-path', '../fake-tofu', '--no-dependency-fetch-output-from-state'], {}, 'real'],
+			[[], {TG_TF_PATH: path.join(root, 'fake-tofu'), TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE: 'true'}, 'real'],
+			[['--tf-path', path.join(root, 'fake-tofu'), '--no-dependency-outputs'], {}, 'mock']
+		] as [string[], Record<string, string>, string][]) {
+			const result = spawnSync(process.execPath, [cli, 'render', ...args], {cwd: app, encoding: 'utf8', env: {...env, ...extra}});
+			expect(result.status, `${args.join(' ')}: ${result.stderr}`).to.equal(0);
+			expect(result.stdout, args.join(' ')).to.equal(printed(id));
+		}
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
@@ -415,6 +1035,46 @@ describe('CLI configuration discovery', function () {
 			{encoding: 'utf8', env: {PATH: empty}});
 		expect(result.status).to.not.equal(0);
 		expect(`${result.stdout}${result.stderr}`).to.contain('missing from your $PATH');
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('renders dependencies that read no outputs with neither executable on PATH', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-tfpath-unread-'));
+		const empty = path.join(root, 'empty');
+		const unit = path.join(root, 'unit');
+		await fs.mkdir(empty);
+		await fs.mkdir(unit);
+		await fs.writeFile(path.join(unit, 'terragrunt.hcl'), [
+			'dependency "shard" {',
+			'  expansion {',
+			'    count = 2',
+			'  }',
+			'  config_path  = "../shard-${count.index}"',
+			'  skip_outputs = true',
+			'  mock_outputs = { name = "shard-${count.index}" }',
+			'}',
+			'dependency "vpc" {',
+			'  config_path  = "../vpc"',
+			'  skip_outputs = true',
+			'  mock_outputs = { id = "vpc-mock" }',
+			'}',
+			'dependency "off" {',
+			'  config_path  = "../off"',
+			'  enabled      = false',
+			'  mock_outputs = { id = "off-mock" }',
+			'}',
+			'inputs = {',
+			'  shard = dependency.shard[1].outputs.name',
+			'  vpc   = dependency.vpc.outputs.id',
+			'  off   = dependency.off.outputs.id',
+			'}',
+			''
+		].join('\n'));
+		const cli = path.resolve('dist/cli.cjs');
+		const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', unit],
+			{encoding: 'utf8', env: {PATH: empty}});
+		expect(result.status).to.equal(0, result.stderr);
+		expect(JSON.parse(result.stdout).inputs).to.deep.equal({shard: 'shard-1', vpc: 'vpc-mock', off: 'off-mock'});
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
@@ -1187,7 +1847,7 @@ describe('CLI configuration discovery', function () {
 		const result = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--working-dir', made.consumer],
 			{cwd: made.consumer, encoding: 'utf8', env});
 		expect(result.status).to.equal(1, result.stderr);
-		expect(result.stderr).to.contain('Missing attribute "b"');
+		expect(result.stderr).to.contain('This object does not have an attribute named "b".');
 		await fs.rm(made.root, {recursive: true, force: true});
 	});
 
@@ -1321,13 +1981,13 @@ describe('CLI configuration discovery', function () {
 
 		const typo = await validate('local.rules.nope');
 		expect(typo.status).to.equal(1, typo.stderr);
-		expect(typo.stderr).to.contain('Missing attribute "nope"');
+		expect(typo.stderr).to.contain('This object does not have an attribute named "nope".');
 
 		const located = await validate('local.rules.nope', ['--json']);
 		expect(located.status).to.equal(1, located.stderr);
 		expect(JSON.parse(located.stdout).map((item: {range: {filename: string; start: {line: number; column: number}}; detail: string}) =>
 			[item.range.filename, item.range.start.line, item.range.start.column, item.detail])).to.deep.equal([
-			[path.join(made.root, 'terragrunt.hcl'), 8, 13, 'Missing attribute "nope" on "rules"']
+			[path.join(made.root, 'terragrunt.hcl'), 8, 24, 'This object does not have an attribute named "nope".']
 		]);
 		await fs.rm(made.root, {recursive: true, force: true});
 	});
@@ -1337,25 +1997,127 @@ describe('CLI configuration discovery', function () {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-located-')));
 		await fs.mkdir(path.join(root, '.git'));
 		const parent = path.join(root, 'parent.hcl');
-		await fs.writeFile(parent, 'inputs = {\n  region = local.nope\n  zone   = local.missing\n}\n');
+		await fs.writeFile(parent, [
+			'locals {',
+			'  rules = { public = "open" }',
+			'}',
+			'inputs = {',
+			'  region = local.nope',
+			'  zone   = local.missing',
+			'  rule   = local.rules.plian',
+			'  deep   = local.rules.public.x.y',
+			'}',
+			''
+		].join('\n'));
 		const unitDir = path.join(root, 'live', 'app');
 		await fs.mkdir(unitDir, {recursive: true});
 		await fs.writeFile(path.join(unitDir, 'terragrunt.hcl'), 'include "root" {\n  path = find_in_parent_folders("parent.hcl")\n}\n');
 
 		const json = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', root], {cwd: root, encoding: 'utf8'});
 		expect(json.status).to.equal(1, json.stderr);
-		expect(JSON.parse(json.stdout).map((item: {range: {filename: string; start: {line: number; column: number}}; detail: string}) =>
-			[item.range.filename, item.range.start.line, item.range.start.column, item.detail])).to.deep.equal([
-			[parent, 2, 12, 'Undefined local value "nope"'],
-			[parent, 3, 12, 'Undefined local value "missing"']
+		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
+			[parent, '5:17', '5:22', 'Undefined local value "nope"'],
+			[parent, '6:17', '6:25', 'Undefined local value "missing"'],
+			[parent, '7:23', '7:29', 'This object does not have an attribute named "plian".'],
+			[parent, '8:30', '8:32', "Can't access attributes on a primitive-typed value (string)."]
 		]);
 
 		const text = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--working-dir', root], {cwd: root, encoding: 'utf8'});
 		expect(text.stderr).to.equal([
 			`${parent}: HCL validation error: Undefined local value "nope"`,
 			`${parent}: HCL validation error: Undefined local value "missing"`,
+			`${parent}: HCL validation error: This object does not have an attribute named "plian".`,
+			`${parent}: HCL validation error: Can't access attributes on a primitive-typed value (string).`,
 			''
 		].join('\n'));
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reports an undefined local read inside a locals block over the whole reference, and a missing attribute there at its step', async () => {
+		const cli = path.resolve('dist/cli.cjs');
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-located-')));
+		await fs.mkdir(path.join(root, '.git'));
+		const unit = path.join(root, 'terragrunt.hcl');
+		await fs.writeFile(unit, [
+			'locals {',
+			'  rules = { public = "open" }',
+			'  a = local.missing_01.x',
+			'  b = local.rules.plian',
+			'}',
+			''
+		].join('\n'));
+
+		const json = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', root], {cwd: root, encoding: 'utf8'});
+		expect(json.status).to.equal(1, json.stderr);
+		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
+			[unit, '3:7', '3:25', 'Undefined local value "missing_01"'],
+			[unit, '4:18', '4:24', 'This object does not have an attribute named "plian".']
+		]);
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reports a local missing behind an include at its name, and an index out of range over its brackets', async () => {
+		const cli = path.resolve('dist/cli.cjs');
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-located-')));
+		await fs.mkdir(path.join(root, '.git'));
+		await fs.writeFile(path.join(root, 'parent.hcl'), 'locals {\n  region = "eu-west-2"\n}\n');
+		const unitDir = path.join(root, 'live', 'app');
+		await fs.mkdir(unitDir, {recursive: true});
+		const unit = path.join(unitDir, 'terragrunt.hcl');
+		await fs.writeFile(unit, [
+			'include "root" {',
+			'  path   = find_in_parent_folders("parent.hcl")',
+			'  expose = true',
+			'}',
+			'locals {',
+			'  list = [1, 2, 3]',
+			'}',
+			'inputs = {',
+			'  a = include.root.locals.nope',
+			'  b = local.list[3]',
+			'}',
+			''
+		].join('\n'));
+
+		const json = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', root], {cwd: root, encoding: 'utf8'});
+		expect(json.status).to.equal(1, json.stderr);
+		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
+			[unit, '9:26', '9:31', 'Undefined local value "nope"'],
+			[unit, '10:17', '10:20', 'The given key does not identify an element in this collection value: the given index is greater than or equal to the length of the collection.']
+		]);
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reports the faults of an included file and of the unit together, and an index of an index over its own brackets', async () => {
+		const cli = path.resolve('dist/cli.cjs');
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-located-')));
+		await fs.mkdir(path.join(root, '.git'));
+		const parent = path.join(root, 'parent.hcl');
+		await fs.writeFile(parent, 'inputs = {\n  a = local.nope\n}\n');
+		const unitDir = path.join(root, 'live', 'app');
+		await fs.mkdir(unitDir, {recursive: true});
+		const unit = path.join(unitDir, 'terragrunt.hcl');
+		await fs.writeFile(unit, [
+			'include "root" {',
+			'  path = find_in_parent_folders("parent.hcl")',
+			'}',
+			'locals {',
+			'  grid = [["a"]]',
+			'}',
+			'inputs = {',
+			'  b      = local.missing',
+			'  nested = local.grid[0][4]',
+			'}',
+			''
+		].join('\n'));
+
+		const json = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', root], {cwd: root, encoding: 'utf8'});
+		expect(json.status).to.equal(1, json.stderr);
+		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
+			[parent, '2:12', '2:17', 'Undefined local value "nope"'],
+			[unit, '8:17', '8:25', 'Undefined local value "missing"'],
+			[unit, '9:25', '9:28', 'The given key does not identify an element in this collection value.']
+		]);
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
@@ -1415,21 +2177,21 @@ describe('CLI configuration discovery', function () {
 		await fs.rm(made.root, {recursive: true, force: true});
 	});
 
-	it('does not report an inherited generate block replaced by the unit', async () => {
+	it('refuses a generate block a unit declares again over an included one, as Terragrunt v1.2.2 does', async () => {
 		const cli = path.resolve('dist/cli.cjs');
 		const made = await workspaceWithUnappliedDependency([
 			'include "root" { path = find_in_parent_folders("terragrunt.hcl") }',
-			'generate "file" {\n  path = "x.tf"\n  contents = "known"\n}'
+			'generate "file" {\n  path = "x.tf"\n  if_exists = "overwrite"\n  contents = "known"\n}'
 		]);
+		// The included block is refused even though its contents cannot be known yet: the label is what clashes.
 		await fs.writeFile(path.join(made.root, 'terragrunt.hcl'), [
 			'dependency "producer" { config_path = "../producer" }',
-			'generate "file" {\n  path = "x.tf"\n  contents = dependency.producer.outputs.answer\n}'
+			'generate "file" {\n  path = "x.tf"\n  if_exists = "overwrite"\n  contents = dependency.producer.outputs.answer\n}'
 		].join('\n'));
 		const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', made.consumer],
 			{cwd: made.consumer, encoding: 'utf8'});
-		expect(result.status).to.equal(0, result.stderr);
-		expect(JSON.parse(result.stdout).generate.file.contents).to.equal('known');
-		expect(result.stderr).to.equal('');
+		expect(result.status).to.equal(1);
+		expect(result.stderr).to.contain('Detected generate blocks with the same name: [file]');
 		await fs.rm(made.root, {recursive: true, force: true});
 	});
 
@@ -1587,7 +2349,8 @@ describe('CLI configuration discovery', function () {
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
-	it('counts the variables Terragrunt passes outside inputs with --inputs', async () => {
+	it('counts the variables Terragrunt passes outside inputs with --inputs', async function () {
+		this.timeout(20000);
 		const cli = path.resolve('dist/cli.cjs');
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-passed-')));
 		await fs.mkdir(path.join(root, '.git'));
@@ -1608,14 +2371,32 @@ describe('CLI configuration discovery', function () {
 			['', {TF_VAR_name: 'app'}],
 			[block('env_vars = { TF_VAR_name = "app" }')],
 			[block('arguments = ["-var=name=app"]')],
-			[block('arguments = ["-var-file=common.tfvars"]')],
+			[block('arguments = ["-var-file=live/app/common.tfvars"]')],
 			[block('required_var_files = ["${get_terragrunt_dir()}/common.tfvars"]')],
+			[block('required_var_files = ["live/app/common.tfvars"]')],
+			[block('optional_var_files = ["live/app/common.tfvars"]')],
 			['', {}, ['-var=name=app']],
-			['', {}, ['-var-file=live/app/common.tfvars']]
+			['', {}, ['--var=name=app']],
+			['', {}, ['-var-file=live/app/common.tfvars']],
+			['', {}, ['--var-file=live/app/common.tfvars']]
 		] as [string, Record<string, string>?, string[]?][]) {
 			const result = await validate(terraform, env, flags);
 			expect(result.status).to.equal(0, `${terraform} ${JSON.stringify(env)} ${JSON.stringify(flags)}: ${result.stderr}`);
 		}
+
+		const missingName = `${unit}: HCL validation error: Missing required module inputs: name\n`;
+		for (const flags of [['-var', 'name=app'], ['--var', 'name=app'], ['-var-file', 'live/app/common.tfvars'], ['--var-file', 'live/app/common.tfvars']]) {
+			const result = await validate('', {}, flags);
+			expect([result.status, result.stderr], flags.join(' ')).to.deep.equal([1, missingName]);
+		}
+
+		for (const attribute of ['arguments = ["-var-file=common.tfvars"]', 'required_var_files = ["common.tfvars"]']) {
+			const result = await validate(block(attribute));
+			expect(result.status, attribute).to.equal(1);
+			expect(result.stderr, attribute).to.contain(`var file ${path.join(root, 'common.tfvars')} could not be read`);
+		}
+		const optional = await validate(block('optional_var_files = ["common.tfvars"]'));
+		expect([optional.status, optional.stderr]).to.deep.equal([1, missingName]);
 
 		const quoted = await validate(block('arguments = ["-var=\'name\'=app"]'));
 		expect(quoted.status).to.equal(1);
@@ -1764,6 +2545,132 @@ describe('CLI configuration discovery', function () {
 		expect(output).to.contain('count = 3');
 
 		await fs.rm(root, {recursive: true, force: true});
+	});
+});
+
+describe('CLI on a dependencies path that is not a directory', function () {
+	// Each case is a process of its own.
+	this.timeout(60000);
+	const cli = path.resolve('dist/cli.cjs');
+	const missing = (entries: string[]): string => `Found paths in the 'dependencies' block that do not exist: [${entries.join(' ')}]`;
+	let root: string;
+
+	beforeEach(async () => {
+		root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-dependencies-')));
+	});
+
+	afterEach(async () => {
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('fails render and a run with Terragrunt v1.2.2\'s message, naming each path that is not a directory', async () => {
+		const unit = path.join(root, 'unit');
+		await fs.mkdir(path.join(unit, 'present'), {recursive: true});
+		await fs.writeFile(path.join(unit, 'afile'), '');
+		await fs.symlink('gone', path.join(unit, 'dangling'));
+		await fs.symlink('present', path.join(unit, 'linked'));
+		await fs.writeFile(path.join(unit, 'terragrunt.hcl'), [
+			'dependencies {',
+			'  paths = ["../nope", "present", "./missing/", "afile", "dangling", "linked", "/nonexistent-tghclp/x/../y", "../nope"]',
+			'}',
+			''
+		].join('\n'));
+		await fs.writeFile(path.join(root, 'tofu'), `#!/bin/sh\ntouch "${path.join(root, 'ran')}"\n`, {mode: 0o755});
+		// What Terragrunt v1.2.2 reports for the same unit: a path that is relative to the unit, cleaned, an absolute
+		// one as written, each in the order and as often as it is written. A file and a dangling link are not
+		// directories; a link to a directory is one.
+		const expected = missing([
+			`../nope (${path.join(root, 'nope')})`,
+			`./missing/ (${path.join(unit, 'missing')})`,
+			`afile (${path.join(unit, 'afile')})`,
+			`dangling (${path.join(unit, 'dangling')})`,
+			'/nonexistent-tghclp/x/../y (/nonexistent-tghclp/x/../y)',
+			`../nope (${path.join(root, 'nope')})`
+		]);
+		for (const args of [['render'], ['render', '--json'], ['plan', '--tf-path', path.join(root, 'tofu')]]) {
+			const result = spawnSync(process.execPath, [cli, ...args, '--working-dir', unit], {cwd: unit, encoding: 'utf8'});
+			expect(result.status, args.join(' ')).to.equal(1);
+			expect(result.stdout, args.join(' ')).to.equal('');
+			expect(result.stderr.trim(), args.join(' ')).to.equal(expected);
+		}
+		// The run stops before it runs anything.
+		expect(fsSync.existsSync(path.join(root, 'ran'))).to.equal(false);
+	});
+
+	it('resolves an included file\'s paths against the unit, a read configuration\'s against its own folder, and a JSON configuration\'s', async () => {
+		for (const dir of ['inc', 'nomerge', 'rtc', 'other', 'json']) await fs.mkdir(path.join(root, dir));
+		await fs.writeFile(path.join(root, 'root.hcl'), 'dependencies {\n  paths = ["nope"]\n}\n');
+		await fs.writeFile(path.join(root, 'inc', 'terragrunt.hcl'), 'include "root" {\n  path = "../root.hcl"\n}\n');
+		await fs.writeFile(path.join(root, 'nomerge', 'terragrunt.hcl'), 'include "root" {\n  path           = "../root.hcl"\n  merge_strategy = "no_merge"\n}\n');
+		await fs.writeFile(path.join(root, 'other', 'terragrunt.hcl'), 'dependencies {\n  paths = ["../nope"]\n}\n');
+		await fs.writeFile(path.join(root, 'rtc', 'terragrunt.hcl'), 'locals {\n  other = read_terragrunt_config("../other/terragrunt.hcl")\n}\n');
+		await fs.writeFile(path.join(root, 'json', 'terragrunt.hcl.json'), '{"dependencies": {"paths": ["../nope"]}}');
+		const render = (dir: string, ...args: string[]) => spawnSync(process.execPath, [cli, 'render', ...args, '--working-dir', path.join(root, dir)], {cwd: path.join(root, dir), encoding: 'utf8'});
+		// What Terragrunt v1.2.2 does with the same files.
+		for (const args of [[], ['--json']]) {
+			const included = render('inc', ...args);
+			expect(included.status).to.equal(1);
+			expect(included.stderr.trim()).to.equal(missing([`nope (${path.join(root, 'inc', 'nope')})`]));
+			// A configuration included without merging is not converted, and nothing in it is checked.
+			const unmerged = render('nomerge', ...args);
+			expect(unmerged.status).to.equal(0, unmerged.stderr);
+			const json = render('json', ...args);
+			expect(json.status).to.equal(1);
+			expect(json.stderr.trim()).to.equal(missing([`../nope (${path.join(root, 'nope')})`]));
+		}
+		const read = render('rtc');
+		expect(read.status).to.equal(1);
+		expect(read.stderr).to.contain(missing([`../nope (${path.join(root, 'nope')})`]));
+	});
+
+	it('resolves a path through a link by its name, as Terragrunt v1.2.2 does, not by where the link leads', async () => {
+		// link/../x is x beside the link, whatever folder the link leads into.
+		for (const unit of ['fails', 'passes']) {
+			await fs.mkdir(path.join(root, unit, 'nested', 'inner'), {recursive: true});
+			await fs.symlink(path.join('nested', 'inner'), path.join(root, unit, 'link'));
+			await fs.writeFile(path.join(root, unit, 'terragrunt.hcl'), 'dependencies {\n  paths = ["link/../x"]\n}\n');
+		}
+		await fs.mkdir(path.join(root, 'fails', 'nested', 'x'));
+		await fs.mkdir(path.join(root, 'passes', 'x'));
+		const render = (unit: string) => spawnSync(process.execPath, [cli, 'render', '--working-dir', path.join(root, unit)], {cwd: path.join(root, unit), encoding: 'utf8'});
+		const fails = render('fails');
+		expect(fails.status).to.equal(1);
+		expect(fails.stderr.trim()).to.equal(missing([`link/../x (${path.join(root, 'fails', 'x')})`]));
+		const passes = render('passes');
+		expect(passes.status).to.equal(0, passes.stderr);
+		expect(passes.stdout).to.equal('dependencies {\n  paths = ["link/../x"]\n}\n');
+	});
+
+	it('validates as Terragrunt v1.2.2 does: a diagnostic at each missing path the unit spells out, else the error', async () => {
+		for (const dir of ['unit/b', 'inc', 'computed']) await fs.mkdir(path.join(root, dir), {recursive: true});
+		await fs.writeFile(path.join(root, 'unit', 'terragrunt.hcl'), 'locals {\n  x = 1\n}\ndependencies {\n  paths = ["a", "b",\n    "./c/", "a"]\n}\n');
+		await fs.writeFile(path.join(root, 'root.hcl'), 'dependencies {\n  paths = ["nope"]\n}\n');
+		await fs.writeFile(path.join(root, 'inc', 'terragrunt.hcl'), 'include "root" {\n  path = "../root.hcl"\n}\n');
+		await fs.writeFile(path.join(root, 'computed', 'terragrunt.hcl'), 'locals {\n  d = "nope2"\n}\ndependencies {\n  paths = ["nope1", local.d]\n}\n');
+		const validate = (dir: string) => spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', path.join(root, dir)], {cwd: path.join(root, dir), encoding: 'utf8'});
+		// What Terragrunt v1.2.2 reports for the same files, but for the source snippet it adds to each diagnostic.
+		const at = (line: number, column: number, byte: number, length: number) => ({
+			range: {
+				filename: path.join(root, 'unit', 'terragrunt.hcl'),
+				start: {line, column, byte},
+				end: {line, column: column + length, byte: byte + length}
+			},
+			summary: 'Missing dependency',
+			detail: 'This directory does not exist.',
+			severity: 'error'
+		});
+		const spelled = validate('unit');
+		expect(spelled.status).to.equal(1, spelled.stderr);
+		expect(JSON.parse(spelled.stdout)).to.deep.equal([at(5, 12, 45, 3), at(6, 5, 59, 6), at(6, 13, 67, 3)]);
+		// A path the unit does not spell out, from an include or computed, leaves the error as it is.
+		const included = validate('inc');
+		expect(included.status).to.equal(1);
+		expect(included.stdout).to.equal('');
+		expect(included.stderr.trim()).to.equal(missing([`nope (${path.join(root, 'inc', 'nope')})`]));
+		const computed = validate('computed');
+		expect(computed.status).to.equal(1);
+		expect(computed.stdout).to.equal('');
+		expect(computed.stderr.trim()).to.equal(missing([`nope1 (${path.join(root, 'computed', 'nope1')})`, `nope2 (${path.join(root, 'computed', 'nope2')})`]));
 	});
 });
 

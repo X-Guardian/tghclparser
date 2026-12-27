@@ -765,11 +765,18 @@ function decimalOf(mantissa: bigint, shift: number): Decimal {
 		digits = (mantissa * pow5(-shift)).toString();
 		exponent = digits.length + shift;
 	}
-	return { mant: digits.replace(/0+$/u, ''), exp: exponent };
+	return { mant: withoutTrailingZeros(digits), exp: exponent };
+}
+
+/** The digits without their trailing zeros, found from the end: a pattern backtracks over every run of zeros. */
+function withoutTrailingZeros(digits: string): string {
+	let end = digits.length;
+	while (end > 0 && digits.charCodeAt(end - 1) === 48) end--;
+	return digits.slice(0, end);
 }
 
 function trimDecimal(digits: Decimal): void {
-	digits.mant = digits.mant.replace(/0+$/u, '');
+	digits.mant = withoutTrailingZeros(digits.mant);
 	if (digits.mant.length === 0) digits.exp = 0;
 }
 
@@ -808,6 +815,13 @@ function digitAt(digits: Decimal, index: number): string {
 	return index >= 0 && index < digits.mant.length ? digits.mant[index] : '0';
 }
 
+/** Whether 2^two < 10^ten, exactly. */
+function powerOfTwoBelowPowerOfTen(two: number, ten: number): boolean {
+	if (two < 0 && ten >= 0) return true;
+	if (two >= 0 && ten <= 0) return false;
+	return pow2(Math.max(two, 0)) * 10n ** BigInt(Math.max(-ten, 0)) < 10n ** BigInt(Math.max(ten, 0)) * pow2(Math.max(-two, 0));
+}
+
 /** Go's roundShortest: the fewest digits that lie within half a unit in the last place of the number's precision. */
 function roundShortest(digits: Decimal, number: CtyNumber): void {
 	if (digits.mant.length === 0) return;
@@ -817,6 +831,9 @@ function roundShortest(digits: Decimal, number: CtyNumber): void {
 	// The mantissa with precision + 1 bits, so that its last bit is half a unit in the last place.
 	const halfUnits = mantissa << BigInt(number.precision + 1 - length);
 	const scale = exponent - number.precision - 1;
+	// The digits are already the fewest when half a unit, 2^scale, is less than the weight of their last digit: a
+	// shorter decimal has a zero there, so it differs from the number by at least that weight and lies outside.
+	if (powerOfTwoBelowPowerOfTen(scale, digits.exp - digits.mant.length)) return;
 	const lower = decimalOf(halfUnits - 1n, scale);
 	const upper = decimalOf(halfUnits + 1n, scale);
 	const inclusive = (halfUnits & 2n) === 0n;

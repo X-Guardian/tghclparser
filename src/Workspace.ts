@@ -17,9 +17,9 @@ import { RemoteModuleStore } from './remote-modules';
 import { ParsedDocument } from './ParsedDocument';
 import { Schema } from './Schema';
 import { unlessUnresolved } from './unresolved';
-import { automaticVarFiles, varFileNames, varFlags } from './var-files';
 import { discoveryEvaluates } from './discovery-reads';
 import { fileset, filesetRoot } from './functions/fileset';
+import { automaticVarFiles, varFileNames, varFlags } from './var-files';
 import { expandTerragruntGlob } from './functions/terragrunt_glob';
 import { parseJsonDocument, unwrapSensitive } from './functions/utils';
 
