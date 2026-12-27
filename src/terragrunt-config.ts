@@ -15,6 +15,20 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { CtyNumber } from './cty-number';
+import { instanceAddress, type InstanceKey } from './expansion';
+import { type CtyType, ctyBool, ctyDynamic, ctyNumber, ctyString, listOf, mapOf, objectOf } from './cty-types';
+import {
+	convertToRuntimeValue,
+	makeArrayValue,
+	makeBooleanValue,
+	makeListValue,
+	makeMapValue,
+	makeNullValue,
+	makeNumberValue,
+	makeObjectValue,
+	makeStringValue
+} from './functions/utils';
+import type { RuntimeValue, ValueType } from './model';
 
 /** A value as runtimeValueToPlain gives it. */
 export type Plain = unknown;
@@ -77,9 +91,30 @@ export interface RemoteState {
 	encryption: Record<string, Plain> | undefined;
 }
 
-/** A `dependency` block. */
+/**
+ * A `dependency` block as it is written, quoted for the elements an `expansion` block split it into: what `render`
+ * prints above the elements, and what `render --json` prints in their place.
+ */
+export interface SourceBlock {
+	/** Where the block is written, which every element of one block shares. */
+	id: string;
+	/** The block's text, from its type to its closing brace. */
+	text: string;
+	/** The block's body as a JSON configuration would write it, each reference left as a template. */
+	asCty: Plain;
+}
+
+/** Which element of an expanded block a dependency is, and the block it came from. */
+export interface DependencyInstance {
+	key: InstanceKey;
+	source: SourceBlock;
+}
+
+/** A `dependency` block, or one element of a block expanded with `count` or `for_each`. */
 export interface Dependency {
 	name: string;
+	/** Set on an element of an expanded block. */
+	instance?: DependencyInstance;
 	configPath: Plain;
 	enabled?: boolean;
 	skipOutputs?: boolean;
@@ -197,6 +232,14 @@ export interface ConfigBlock {
 	type: string;
 	labels: string[];
 	body: ConfigBody;
+	/**
+	 * Set on a block that nests an `expansion` block: its elements, each with its key and its body read with its
+	 * `each` or `count`, and the block as written.
+	 */
+	expansion?: {
+		elements: () => Promise<Array<{ key: InstanceKey; body: ConfigBody }>>;
+		source: () => Promise<SourceBlock>;
+	};
 }
 
 /** The value of each attribute of a body that can be known, by name; an unknown one is left out, as unset. */
@@ -488,11 +531,37 @@ function decodeRemoteStateAttribute(value: Plain, where: string): RemoteState {
 	return remoteStateOf(values, where, true);
 }
 
-async function decodeDependency(block: ConfigBlock): Promise<Dependency> {
-	const where = block.body.where;
-	const name = onlyLabel(block, where);
-	refuseBlocks(block.body, []);
-	const values = await readAttributes(block.body, ['config_path', 'enabled', 'skip_outputs', 'mock_outputs', 'mock_outputs_allowed_terraform_commands', 'mock_outputs_merge_with_state', 'mock_outputs_merge_strategy_with_state']);
+/**
+ * The dependencies a `dependency` block gives: itself, or one for each element of its `expansion`, in the order the
+ * elements are iterated, none for an expansion over nothing. Every element is decoded before any fault is reported,
+ * as Terragrunt decodes them, and the first fault found is reported.
+ */
+async function decodeDependencyBlock(block: ConfigBlock): Promise<Dependency[]> {
+	const name = onlyLabel(block, block.body.where);
+	if (!block.expansion) {
+		refuseBlocks(block.body, []);
+		return [await decodeDependency(name, block.body)];
+	}
+	refuseBlocks(block.body, ['expansion']);
+	const elements = await block.expansion.elements();
+	if (elements.length === 0) return [];
+	const source = await block.expansion.source();
+	const dependencies: Dependency[] = [];
+	const faults: unknown[] = [];
+	for (const element of elements) {
+		try {
+			dependencies.push({ ...await decodeDependency(name, element.body), instance: { key: element.key, source } });
+		} catch (error) {
+			faults.push(error);
+		}
+	}
+	if (faults.length > 0) throw faults[0];
+	return dependencies;
+}
+
+async function decodeDependency(name: string, body: ConfigBody): Promise<Dependency> {
+	const where = body.where;
+	const values = await readAttributes(body, ['config_path', 'enabled', 'skip_outputs', 'mock_outputs', 'mock_outputs_allowed_terraform_commands', 'mock_outputs_merge_with_state', 'mock_outputs_merge_strategy_with_state']);
 	return {
 		name,
 		configPath: values.has('config_path') ? values.get('config_path') : null,
@@ -746,8 +815,8 @@ export async function decodeConfigFile(body: ConfigBody, workingDir: string): Pr
 				config.dependencies = await decodeDependenciesBlock(block);
 				break;
 			case 'dependency': {
-				const dependency = await unlessUnresolved(() => decodeDependency(block));
-				if (dependency) config.dependencyBlocks.push(dependency);
+				const dependencies = await unlessUnresolved(() => decodeDependencyBlock(block));
+				if (dependencies) config.dependencyBlocks.push(...dependencies);
 				break;
 			}
 			case 'generate': {
@@ -859,88 +928,6 @@ export async function isDirectory(target: string): Promise<boolean> {
 	}
 }
 
-/** The blocks of a JSON configuration, and how each is written there: one body, or bodies by label. */
-const JSON_BLOCKS: Record<string, Record<string, 'single' | 'labelled'>> = {
-	'': {
-		locals: 'single', include: 'labelled', terraform: 'single', dependencies: 'single', dependency: 'labelled',
-		feature: 'labelled', engine: 'single', exclude: 'single', errors: 'single', catalog: 'single'
-	},
-	terraform: { extra_arguments: 'labelled', before_hook: 'labelled', after_hook: 'labelled', error_hook: 'labelled' },
-	errors: { retry: 'labelled', ignore: 'labelled' }
-};
-
-/**
- * Refuses a string of a JSON configuration that holds a template sequence: HCL evaluates `${` and `%{` in a JSON
- * string as it does in HCL, and a JSON configuration is read here as the literal values it holds.
- */
-function literalJson(value: Plain, where: string): Plain {
-	if (typeof value === 'string') {
-		let literal = '';
-		for (let index = 0; index < value.length; index++) {
-			const character = value[index];
-			if ((character === '$' || character === '%') && value[index + 1] === character && value[index + 2] === '{') {
-				literal += `${character}{`;
-				index += 2;
-			} else if ((character === '$' || character === '%') && value[index + 1] === '{') {
-				throw new Error(`${where}: template sequences in a JSON configuration are not evaluated: ${JSON.stringify(value)}`);
-			} else {
-				literal += character;
-			}
-		}
-		return literal;
-	}
-	if (Array.isArray(value)) return value.map(item => literalJson(item, where));
-	if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, literalJson(item, where)]));
-	return value;
-}
-
-/** A body of a JSON configuration, `blocks` naming which of its keys are blocks. */
-function jsonBody(value: Record<string, Plain>, where: string, blocks: Record<string, 'single' | 'labelled'>): ConfigBody {
-	const body: ConfigBody = { where, attributes: new Map(), blocks: [] };
-	for (const [key, item] of Object.entries(value)) {
-		const kind = blocks[key];
-		if (kind === undefined) {
-			const literal = literalJson(item, where);
-			body.attributes.set(key, async () => literal);
-			continue;
-		}
-		if (!isRecord(item)) throw new Error(`${where}: ${key} must be an object`);
-		const nested = JSON_BLOCKS[key] ?? {};
-		if (kind === 'single') {
-			body.blocks.push({ type: key, labels: [], body: jsonBody(item, `${where}: ${key}`, nested) });
-			continue;
-		}
-		for (const [label, entry] of Object.entries(item)) {
-			if (!isRecord(entry)) throw new Error(`${where}: ${key} "${label}" must be an object`);
-			body.blocks.push({ type: key, labels: [label], body: jsonBody(entry, `${where}: ${key} "${label}"`, nested) });
-		}
-	}
-	return body;
-}
-
-/**
- * The configuration a JSON configuration file holds, whose values are read as written.
- *
- * @param document the file's JSON document.
- * @param where the file, which the messages name.
- * @param workingDir the folder of the unit, as {@link decodeConfigFile} takes it.
- * @throws Error for an include, which is not read from a JSON configuration here, for a template sequence, and for
- *   everything {@link decodeConfigFile} refuses.
- */
-export async function decodeJsonConfig(document: Plain, where: string, workingDir: string): Promise<TerragruntConfig> {
-	if (!isRecord(document)) throw new Error('JSON configuration must be an object');
-	if ('include' in document) throw new Error(`${where}: include is not read from a JSON configuration`);
-	const { inputs, ...rest } = document;
-	const config = await decodeConfigFile(jsonBody(rest, where, JSON_BLOCKS['']), workingDir);
-	const locals = rest.locals;
-	if (isRecord(locals) && Object.keys(locals).length > 0) config.locals = literalJson(locals, where) as Record<string, Plain>;
-	if (inputs !== undefined && inputs !== null) {
-		if (!isRecord(inputs)) throw new Error(`${where}: inputs must be an object`);
-		config.inputs = literalJson(inputs, where) as Record<string, Plain>;
-	}
-	return config;
-}
-
 /**
  * Merges a value into another as Terragrunt's deepMergeCtyMaps does for a dependency's `mock_outputs` and a feature's
  * `default`: objects key by key, recursively, the source winning; anything else replaced by the source.
@@ -1034,7 +1021,7 @@ export function mergeShallow(target: TerragruntConfig, source: TerragruntConfig)
 			mergeTerraformLists(target.terraform, source.terraform);
 		}
 	}
-	target.dependencyBlocks = mergeByName(target.dependencyBlocks, source.dependencyBlocks, dependency => dependency.name, (_, from) => from);
+	target.dependencyBlocks = mergeByName(target.dependencyBlocks, source.dependencyBlocks, dependencyAddress, (_, from) => from);
 	target.dependencies = mergeModuleDependencies(target.dependencies, source.dependencies);
 	if (target.featureFlags !== undefined || source.featureFlags !== undefined) {
 		target.featureFlags = mergeByName(target.featureFlags ?? [], source.featureFlags ?? [], flag => flag.name, (_, from) => from);
@@ -1120,7 +1107,7 @@ export function mergeDeep(target: TerragruntConfig, source: TerragruntConfig): v
 		mergeErrors(target.errors, source.errors);
 	}
 	target.dependencies = mergeModuleDependencies(target.dependencies, source.dependencies);
-	target.dependencyBlocks = mergeByName(target.dependencyBlocks, source.dependencyBlocks, dependency => dependency.name, deepMergeDependency);
+	target.dependencyBlocks = mergeByName(target.dependencyBlocks, source.dependencyBlocks, dependencyAddress, deepMergeDependency);
 	if (target.featureFlags !== undefined || source.featureFlags !== undefined) {
 		target.featureFlags = mergeByName(target.featureFlags ?? [], source.featureFlags ?? [], flag => flag.name, (into, from) => ({
 			name: from.name || into.name,
@@ -1148,9 +1135,19 @@ export function mergeDeep(target: TerragruntConfig, source: TerragruntConfig): v
 	}
 }
 
-/** A dependency block merged deeply into another of its name, as Dependency.DeepMerge does. */
+/**
+ * A dependency's address, which include merging matches blocks on: its label, and for an element of an expanded block
+ * its key, since every element carries the label its block was written with.
+ */
+export function dependencyAddress(dependency: Dependency): string {
+	return instanceAddress(dependency.name, dependency.instance?.key);
+}
+
+/** A dependency block merged deeply into another of its address, as Dependency.DeepMerge does. */
 function deepMergeDependency(into: Dependency, from: Dependency): Dependency {
 	const merged: Dependency = { ...into };
+	// The expansion of the block merged in replaces the other's outright, so the element is quoted from it.
+	if (from.instance !== undefined) merged.instance = from.instance;
 	if (typeof from.configPath === 'string' && from.configPath !== '') merged.configPath = from.configPath;
 	if (from.enabled !== undefined) merged.enabled = from.enabled;
 	if (from.skipOutputs !== undefined) merged.skipOutputs = from.skipOutputs;
@@ -1250,6 +1247,46 @@ export function remoteStateAsCty(state: RemoteState): Record<string, Plain> {
 	};
 }
 
+/**
+ * The dependencies gathered back under the blocks they were written as: an element of an expanded block in its
+ * block's group, at the place of the block's first element, and every other dependency in a group of its own.
+ */
+export function dependencyGroups(dependencies: readonly Dependency[]): Array<{ source?: SourceBlock; dependencies: Dependency[] }> {
+	const groups: Array<{ source?: SourceBlock; dependencies: Dependency[] }> = [];
+	const bySource = new Map<string, number>();
+	for (const dependency of dependencies) {
+		const source = dependency.instance?.source;
+		if (source === undefined) {
+			groups.push({ dependencies: [dependency] });
+			continue;
+		}
+		const at = bySource.get(source.id);
+		if (at !== undefined) {
+			groups[at].dependencies.push(dependency);
+			continue;
+		}
+		bySource.set(source.id, groups.length);
+		groups.push({ source, dependencies: [dependency] });
+	}
+	return groups;
+}
+
+/**
+ * The dependency blocks by label, as dependencyBlocksAsCty gives them. An expanded block is given as it is written,
+ * since its elements all carry its label.
+ */
+function dependenciesAsCty(dependencies: readonly Dependency[]): Record<string, Plain> {
+	const out: Record<string, Plain> = {};
+	for (const group of dependencyGroups(dependencies)) {
+		if (group.source !== undefined) {
+			out[group.dependencies[0].name] = group.source.asCty;
+			continue;
+		}
+		for (const dependency of group.dependencies) out[dependency.name] = dependencyAsCty(dependency);
+	}
+	return out;
+}
+
 /** A dependency block as GoTypeToCty gives it. */
 export function dependencyAsCty(dependency: Dependency): Record<string, Plain> {
 	return {
@@ -1295,7 +1332,7 @@ export function terragruntConfigAsCty(config: TerragruntConfig): Record<string, 
 		iam_assume_role_session_name: config.iamAssumeRoleSessionName,
 		iam_web_identity_token: config.iamWebIdentityToken,
 		dependencies: config.dependencies ? { paths: config.dependencies.paths } : null,
-		dependency: byName(config.dependencyBlocks, dependencyAsCty),
+		dependency: dependenciesAsCty(config.dependencyBlocks),
 		generate: Object.fromEntries([...config.generate].map(([name, generate]) => [name, generateAsCty(generate)])),
 		iam_assume_role_duration: nullable(config.iamAssumeRoleDuration),
 		inputs: config.inputs === undefined ? null : throughJson(config.inputs),
@@ -1336,4 +1373,159 @@ export function terragruntConfigAsCty(config: TerragruntConfig): Record<string, 
 	if (config.remoteState) out.remote_state = remoteStateAsCty(config.remoteState);
 	if (config.preventDestroy !== undefined) out.prevent_destroy = config.preventDestroy;
 	return out;
+}
+
+/*
+ * The go-cty types of what TerragruntConfigAsCty gives, which `read_terragrunt_config()` returns: a field Terragrunt
+ * holds in a Go struct has the type gocty implies for it, a slice a list and a map a map, and a nil one a null of that
+ * type; a field it carries through JSON (locals, inputs, the backend's settings) holds objects and tuples; and a field
+ * it holds as a cty.Value (a dependency's mock outputs and outputs, a feature's default, the engine's meta) has the
+ * type of the value written or read.
+ */
+
+const stringList = listOf(ctyString);
+const typedObject = (attributes: Record<string, CtyType>): CtyType => objectOf(new Map(Object.entries(attributes)));
+
+const hookType = typedObject({ if: ctyBool, run_on_error: ctyBool, suppress_stdout: ctyBool, working_dir: ctyString, name: ctyString, commands: stringList, execute: stringList });
+const errorHookType = typedObject({ suppress_stdout: ctyBool, working_dir: ctyString, name: ctyString, commands: stringList, execute: stringList, on_errors: stringList });
+const extraArgumentsType = typedObject({ arguments: stringList, required_var_files: stringList, optional_var_files: stringList, env_vars: mapOf(ctyString), name: ctyString, commands: stringList });
+const generateType = typedObject({ hcl_fmt: ctyBool, mutable: ctyBool, path: ctyString, if_exists: ctyString, if_disabled: ctyString, comment_prefix: ctyString, contents: ctyString, disable_signature: ctyBool, disable: ctyBool });
+
+/** Each attribute's type; the dynamic pseudo-type for a field whose type is that of its value, which {@link FieldValue} gives. */
+const configType = typedObject({
+	terraform_binary: ctyString,
+	terraform_version_constraint: ctyString,
+	terragrunt_version_constraint: ctyString,
+	download_dir: ctyString,
+	iam_role: ctyString,
+	iam_assume_role_session_name: ctyString,
+	iam_web_identity_token: ctyString,
+	dependencies: typedObject({ paths: stringList }),
+	dependency: ctyDynamic,
+	generate: mapOf(generateType),
+	iam_assume_role_duration: ctyNumber,
+	inputs: ctyDynamic,
+	locals: ctyDynamic,
+	feature: ctyDynamic,
+	engine: typedObject({ meta: ctyDynamic, source: ctyString, version: ctyString, type: ctyString }),
+	exclude: typedObject({ actions: stringList, if: ctyBool, no_run: ctyBool, exclude_dependencies: ctyBool }),
+	errors: typedObject({
+		retry: listOf(typedObject({ name: ctyString, retryable_errors: stringList, max_attempts: ctyNumber, sleep_interval_sec: ctyNumber })),
+		ignore: ctyDynamic
+	}),
+	terraform: typedObject({
+		extra_arguments: mapOf(extraArgumentsType),
+		source: ctyString,
+		include_in_copy: stringList,
+		exclude_from_copy: stringList,
+		copy_terraform_lock_file: ctyBool,
+		before_hook: mapOf(hookType),
+		after_hook: mapOf(hookType),
+		error_hook: mapOf(errorHookType),
+		update_source_with_cas: ctyBool,
+		mutable: ctyBool,
+		version: ctyString,
+		no_dot_terragrunt_cache: ctyBool
+	}),
+	remote_state: typedObject({
+		backend: ctyString,
+		disable_init: ctyBool,
+		disable_dependency_optimization: ctyBool,
+		generate: typedObject({ path: ctyString, if_exists: ctyString }),
+		config: ctyDynamic,
+		encryption: ctyDynamic
+	}),
+	prevent_destroy: ctyBool
+});
+
+const dependencyType = typedObject({
+	config_path: ctyDynamic,
+	enabled: ctyBool,
+	skip: ctyBool,
+	mock_outputs: ctyDynamic,
+	mock_outputs_allowed_terraform_commands: stringList,
+	mock_outputs_merge_with_state: ctyBool,
+	mock_outputs_merge_strategy_with_state: ctyString,
+	outputs: ctyDynamic,
+	inputs: ctyDynamic,
+	name: ctyString
+});
+const featureType = typedObject({ default: ctyDynamic, name: ctyString });
+const ignoreType = typedObject({ name: ctyString, ignorable_errors: stringList, message: ctyString, signals: ctyDynamic });
+
+/**
+ * The value of a field held as a cty.Value: the one an evaluation gave for it, by its path such as
+ * `dependency.vpc.mock_outputs`, when what the configuration holds is that value; a value merged from several, which
+ * Terragrunt merges through JSON, holds objects and tuples.
+ */
+export type FieldValue = (field: string, plain: Plain) => RuntimeValue<ValueType> | undefined;
+
+/**
+ * The configuration as `read_terragrunt_config()` returns it: what {@link terragruntConfigAsCty} gives, with the go-cty
+ * type Terragrunt gives each field. An expanded dependency block is held as the cty.Value BodyAsCty gives its body,
+ * which holds objects and tuples.
+ *
+ * @param config the configuration.
+ * @param written the values the evaluation gave for the fields Terragrunt holds as cty.Values.
+ */
+export function terragruntConfigValue(config: TerragruntConfig, written: FieldValue): RuntimeValue<ValueType> {
+	const expanded = new Set(config.dependencyBlocks.filter(dependency => dependency.instance).map(dependency => `dependency.${dependency.name}`));
+	return typedField(terragruntConfigAsCty(config), configType, '', (field, plain) => expanded.has(field) ? convertToRuntimeValue(plain) : written(field, plain));
+}
+
+function typedField(plain: Plain, type: CtyType, field: string, written: FieldValue): RuntimeValue<ValueType> {
+	if (type.kind === 'dynamic') return dynamicField(plain, field, written);
+	if (plain === null) return makeNullValue(type);
+	switch (type.kind) {
+		case 'string':
+			return makeStringValue(plain as string);
+		case 'number':
+			return makeNumberValue(plain instanceof CtyNumber ? plain : CtyNumber.fromInt64(plain as number));
+		case 'bool':
+			return makeBooleanValue(plain as boolean);
+		case 'list':
+			return makeListValue(type.element, (plain as Plain[]).map((item, index) => typedField(item, type.element, `${field}.${index}`, written)));
+		case 'map':
+			return makeMapValue(type.element, new Map(Object.entries(plain as Record<string, Plain>).map(([key, item]) => [key, typedField(item, type.element, `${field}.${key}`, written)])));
+		case 'object': {
+			const attributes = new Map<string, RuntimeValue<ValueType>>();
+			for (const [name, item] of Object.entries(plain as Record<string, Plain>)) {
+				const attribute = type.attributes.get(name);
+				if (attribute === undefined) throw new TypeError(`TerragruntConfigAsCty has no attribute ${field ? `${field}.` : ''}${name}`);
+				attributes.set(name, typedField(item, attribute, field ? `${field}.${name}` : name, written));
+			}
+			return makeObjectValue(attributes);
+		}
+		default:
+			throw new TypeError(`TerragruntConfigAsCty holds no field of type ${type.kind}`);
+	}
+}
+
+/** Whether two plain values are the same value, whatever the order of their keys. */
+export function samePlain(left: Plain, right: Plain): boolean {
+	const canonical = (value: Plain): unknown => {
+		if (Array.isArray(value)) return value.map(canonical);
+		if (isRecord(value)) return Object.fromEntries(Object.keys(value).sort(compareBytes).map(key => [key, canonical(value[key])]));
+		return value instanceof CtyNumber ? `n:${value.toString()}` : value;
+	};
+	return JSON.stringify(canonical(left)) === JSON.stringify(canonical(right));
+}
+
+/** A field whose type is that of the value it holds. */
+function dynamicField(plain: Plain, field: string, written: FieldValue): RuntimeValue<ValueType> {
+	const byName = (type: CtyType, asWritten = false): RuntimeValue<ValueType> => makeObjectValue(new Map(Object.entries(plain as Record<string, Plain>)
+		.map(([name, item]) => [name, (asWritten ? written(`${field}.${name}`, item) : undefined) ?? typedField(item, type, `${field}.${name}`, written)])));
+	switch (field) {
+		case 'dependency':
+			return byName(dependencyType, true);
+		case 'feature':
+			return byName(featureType);
+		case 'errors.ignore':
+			return makeArrayValue((plain as Plain[]).map((item, index) => typedField(item, ignoreType, `${field}.${index}`, written)));
+		default:
+			break;
+	}
+	if (/^errors\.ignore\.\d+\.signals$/u.test(field) && isRecord(plain) && Object.keys(plain).length === 0) return makeMapValue(ctyDynamic, new Map());
+	const asWritten = /^(dependency\.[^.]+\.(config_path|mock_outputs|outputs)|feature\.[^.]+\.default|engine\.meta)$/u.test(field);
+	return (asWritten ? written(field, plain) : undefined) ?? convertToRuntimeValue(plain);
 }

@@ -11,11 +11,12 @@ import { URI } from 'vscode-uri';
 import { DiagnosticSeverity } from 'vscode-languageserver';
 
 import { CtyNumber } from './cty-number';
+import { unmarshalType, unmarshalValue } from './cty-json';
 import { ConfigEvaluator, UnresolvedDependencyOutputError, runtimeValueToPlain } from './Evaluator';
 import type { DependencyRequest, RunSettings } from './Evaluator';
 import { goParseDuration, goParseInt } from './go-parse';
 import { orderedCliArgs, singleDashFlag } from './iacargs';
-import { compareStrings, convertToRuntimeValue, makeObjectValue, parseJsonDocument } from './functions/utils';
+import { compareStrings, makeObjectValue, parseJsonDocument } from './functions/utils';
 import type { RuntimeValue, ValueType } from './model';
 import type { FunctionDefinition } from './model';
 import { ambientCredentials } from './credentials';
@@ -30,7 +31,7 @@ import { filterFiles, FilterSyntaxError, parseFilter, parseFilterQueries, pathGl
 import type { Filter } from './terragrunt-filter';
 import { unifiedDiff } from './unified-diff';
 import { createRegistryResolver } from './registry';
-import { decodeJsonConfig, DependencyDirNotFoundError, isDirectory, terragruntConfigAsCty } from './terragrunt-config';
+import { DependencyDirNotFoundError, isDirectory, terragruntConfigAsCty } from './terragrunt-config';
 import type { ErrorHook, Hook, TerragruntConfig } from './terragrunt-config';
 import { terragruntConfigAsHcl } from './terragrunt-config-hcl';
 import { RemoteModuleStore } from './remote-modules';
@@ -130,15 +131,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof CtyNumber);
 }
 
+/** Checks what a stack or values file written in JSON holds; a unit's configuration is read and evaluated instead. */
 function validateJSONShape(value: unknown, fileName: string): void {
 	if (!isRecord(value)) {
 		throw new Error('JSON configuration must be an object');
 	}
 	if (fileName === 'terragrunt.values.hcl.json') return;
-	const stack = fileName === 'terragrunt.stack.hcl.json';
-	const allowed = stack
-		? new Set(['unit', 'stack', 'include', 'locals', 'feature', 'exclude', 'errors', 'autoinclude'])
-		: new Set(['inputs', 'terraform', 'remote_state', 'generate', 'locals', 'dependency', 'dependencies', 'include', 'catalog', 'engine', 'feature', 'exclude', 'errors', 'download_dir', 'prevent_destroy', 'iam_role', 'iam_assume_role_duration', 'iam_assume_role_session_name', 'iam_web_identity_token', 'terraform_binary', 'terraform_version_constraint', 'terragrunt_version_constraint']);
+	const allowed = new Set(['unit', 'stack', 'include', 'locals', 'feature', 'exclude', 'errors', 'autoinclude']);
 	for (const key of Object.keys(value)) {
 		if (!allowed.has(key)) throw new Error(`Unsupported JSON configuration attribute "${key}"`);
 	}
@@ -981,6 +980,15 @@ const STRICT_CONTROLS: Record<string, 'active' | 'completed'> = {
 	'disable-dependent-modules': 'active', 'fast-copy': 'active', 'legacy-gcs-public-prefix': 'active',
 	'legacy-base64gzip': 'completed', 'optional-hooks': 'active'
 };
+
+/**
+ * The strict controls a command runs with, as Terragrunt enables them: every active one under `--strict-mode`, and
+ * otherwise those `--strict-control` names.
+ */
+function enabledStrictControls(settings: CommandSettings): string[] {
+	if (settings.switchOf('strict-mode')) return Object.keys(STRICT_CONTROLS).filter(name => STRICT_CONTROLS[name] === 'active');
+	return [...new Set(settings.valuesOf('strict-control'))];
+}
 
 /** The tips `--no-tip` can suppress. */
 const TIPS = [
@@ -2114,7 +2122,8 @@ export function readRenderSettings(argv: string[], env: NodeJS.ProcessEnv): Comm
  *   the configuration cannot be read.
  */
 async function renderConfig(argv: string[]): Promise<number> {
-	const { given, switchOf, valuesOf, entriesOf, positional } = readRenderSettings(argv, process.env);
+	const settings = readRenderSettings(argv, process.env);
+	const { given, switchOf, valuesOf, entriesOf, positional } = settings;
 	// Help and version are shown whatever value they are given, as Terragrunt shows them.
 	if (given('help')) {
 		console.log(renderUsage());
@@ -2138,13 +2147,13 @@ async function renderConfig(argv: string[]): Promise<number> {
 	if (!switchOf('no-filters-file')) queries.push(...await filterFileLines(path.resolve(workingDir, valuesOf('filters-file')[0] ?? '.terragrunt-filters')));
 	parseFilterQueries(queries);
 	const tfPath = valuesOf('tf-path')[0];
+	const strictControls = enabledStrictControls(settings);
 	const runSettings: RunSettings = {
 		source: valuesOf('source')[0] ?? '',
 		sourceMap: entriesOf('source-map'),
 		// A relative download directory is the working directory's.
 		downloadDir: path.resolve(workingDir, valuesOf('download-dir')[0] ?? '.terragrunt-cache'),
-		// Strict mode enables every strict control.
-		legacyGcsPublicPrefix: switchOf('strict-mode') || valuesOf('strict-control').includes('legacy-gcs-public-prefix'),
+		legacyGcsPublicPrefix: strictControls.includes('legacy-gcs-public-prefix'),
 		featureFlags: entriesOf('feature'),
 		authProviderCmd: valuesOf('auth-provider-cmd')[0]
 	};
@@ -2157,13 +2166,6 @@ async function renderConfig(argv: string[]): Promise<number> {
 	const relative = path.relative(root, realConfig);
 	if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Render configuration is outside the working directory: ${configPath}`);
 	const content = await fs.readFile(realConfig, 'utf8');
-	if (realConfig.endsWith('.json')) {
-		const parsed: unknown = parseJsonDocument(content);
-		validateJSONShape(parsed, path.basename(realConfig));
-		const config = await decodeJsonConfig(parsed, realConfig, path.dirname(realConfig));
-		process.stdout.write(json ? `${renderedJson(terragruntConfigAsCty(config))}\n` : terragruntConfigAsHcl(config));
-		return 0;
-	}
 	// The arguments that are not flags go to OpenTofu, flags with one dash, and so does -no-color when colour is turned
 	// off and they do not hold it already; get_terraform_cli_args() sees them in the order Terragrunt gives them.
 	const cliArgs = ['render', ...positional.map(singleDashFlag)];
@@ -2176,6 +2178,7 @@ async function renderConfig(argv: string[]): Promise<number> {
 		tfPath: tfPath !== undefined && !path.isAbsolute(tfPath) && tfPath.includes(path.sep) ? path.join(workingDir, tfPath) : tfPath,
 		skipOutputs: switchOf('no-dependency-outputs'),
 		runSettings,
+		strictControls,
 		partialRender: true
 	});
 	const config = await evaluator.evaluateRenderedConfig(realConfig, content, root, true);
@@ -2231,6 +2234,7 @@ function evaluatorFor(options: {
 	terraformCommand?: string;
 	terraformCliArgs?: string[];
 	experiments?: string[];
+	strictControls?: readonly string[];
 	tfPath?: string;
 	partialRender?: boolean;
 	skipOutputs?: boolean;
@@ -2244,6 +2248,7 @@ function evaluatorFor(options: {
 		terraformCliArgs: options.terraformCliArgs ?? [],
 		...(options.experiments ? {experiments: options.experiments} : {}),
 		...(options.runSettings ? {runSettings: options.runSettings} : {}),
+		...(options.strictControls ? {strictControls: options.strictControls} : {}),
 		// Terragrunt's warnings go to stderr, as it writes them.
 		warn: message => console.error(message),
 		workspaceTrusted: true,
@@ -2254,12 +2259,15 @@ function evaluatorFor(options: {
 		// so it has to reach the resolver. Without it every evaluation looked
 		// like the same command and a mock could not be scoped at all.
 		//
-		// The executable is resolved here rather than when the evaluator is
-		// built, so a configuration with no dependency to read needs neither
-		// binary installed.
-		resolveDependency: request => options.skipOutputs
-			? unreadDependencyOutputs(request, terraformCommand)
-			: dependencyOutputs(request, options.tfPath ?? tfPathForDependencies(), terraformCommand),
+		// The executable is resolved only for a dependency whose outputs are
+		// read, so a configuration with no dependency to read, or whose
+		// dependencies are disabled or skip their outputs, needs neither binary
+		// installed.
+		resolveDependency: async request => {
+			if (options.skipOutputs) return unreadDependencyOutputs(request, terraformCommand);
+			if (!request.enabled || request.skipOutputs) return skippedDependencyOutputs(request, terraformCommand);
+			return dependencyOutputs(request, options.tfPath ?? tfPathForDependencies(), terraformCommand);
+		},
 	});
 }
 
@@ -2332,21 +2340,37 @@ function allowedMocks(request: DependencyRequest, terraformCommand: string): Map
 }
 
 /**
- * A dependency's outputs without reading them: the mocks the command is allowed, or none.
+ * A dependency's outputs without reading them: its mocks when it is disabled, else the mocks the command is allowed,
+ * or none.
  *
  * Terragrunt's `hcl validate` never runs `output`, so a configuration validates where its dependencies cannot be read,
  * such as a fresh checkout with no providers installed. No outputs is unresolved, which validation does not report.
  *
  * @param request the dependency the evaluator found, with its evaluated mock settings.
  * @param terraformCommand the command being checked for, which decides whether the mocks apply.
- * @returns `{ outputs: … }` from the allowed mocks, or undefined.
+ * @returns `{ outputs: … }` from the mocks, or undefined.
  */
 async function unreadDependencyOutputs(
 	request: DependencyRequest,
 	terraformCommand: string
 ): Promise<RuntimeValue<ValueType> | undefined> {
-	const mocks = allowedMocks(request, terraformCommand);
+	const mocks = request.enabled ? allowedMocks(request, terraformCommand) : request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
 	return mocks === undefined ? undefined : outputsValue(new Map(mocks));
+}
+
+/**
+ * What a dependency that reads no outputs gives, as Terragrunt's setRenderedOutputs leaves it: a disabled one its
+ * mocks, one that skips its outputs its mocks where the command may see them, which a render always may, and
+ * otherwise no outputs at all.
+ *
+ * @param request the dependency, disabled or skipping its outputs, with its evaluated mock settings.
+ * @param terraformCommand the command being run.
+ * @returns `{ outputs: … }` from the mocks, or a value without `outputs`.
+ */
+function skippedDependencyOutputs(request: DependencyRequest, terraformCommand: string): RuntimeValue<ValueType> {
+	const declared = request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
+	const shown = !request.enabled || terraformCommand === 'render' || allowedMocks(request, terraformCommand) !== undefined;
+	return shown && declared !== undefined ? outputsValue(new Map(declared)) : makeObjectValue(new Map());
 }
 
 /**
@@ -2354,14 +2378,16 @@ async function unreadDependencyOutputs(
  * where the author allowed them for the command being run.
  *
  * The evaluator has already found the dependency block -- in the unit or a configuration merged into it -- and
- * evaluated `config_path` and the mock settings; this decides only what the outputs are.
+ * evaluated `config_path` and the mock settings; this decides only what the outputs are. The dependency is enabled
+ * and reads its outputs: {@link skippedDependencyOutputs} answers for one that does not.
  */
 async function dependencyOutputs(
 	request: DependencyRequest,
 	tfPath: string,
 	terraformCommand: string
 ): Promise<RuntimeValue<ValueType> | undefined> {
-	const {name, targetDir: target} = request;
+	const name = request.name;
+	const target = request.target!.dir;
 	const mocks = allowedMocks(request, terraformCommand);
 	const mocksApply = mocks !== undefined;
 	const declared = request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
@@ -2398,12 +2424,19 @@ async function dependencyOutputs(
 	if (!isRecord(raw)) {
 		return unreadable('output command returned an invalid output map');
 	}
+	// Each output's value is decoded as of the type recorded with it, as Terragrunt's
+	// TerraformOutputJSONToCtyValueMap decodes it.
 	const outputs = new Map<string, RuntimeValue<ValueType>>();
 	for (const [key, entry] of Object.entries(raw)) {
 		if (!isRecord(entry) || !('value' in entry)) {
 			return unreadable(`output ${key} has no value`);
 		}
-		outputs.set(key, convertToRuntimeValue(entry.value));
+		if (!('type' in entry)) return unreadable(`output ${key} has no type`);
+		try {
+			outputs.set(key, unmarshalValue(entry.value, unmarshalType(entry.type)));
+		} catch (error) {
+			return unreadable(`output ${key}: ${(error as Error).message}`);
+		}
 	}
 	// A unit that has never been applied is this case, not the one above:
 	// `tofu output -json` prints {} and exits 0 when there is no state, so the
@@ -2966,20 +2999,13 @@ async function executeTerraformCommand(argv: string[]): Promise<number> {
 	for (const configFile of selected) {
 		const unitDir = path.dirname(configFile);
 		const content = await fs.readFile(configFile, 'utf8');
-		let rendered: TerragruntConfig;
-		if (configFile.endsWith('.json')) {
-			const parsed: unknown = parseJsonDocument(content);
-			validateJSONShape(parsed, path.basename(configFile));
-			rendered = await decodeJsonConfig(parsed, configFile, unitDir);
-		} else {
 		await materializeGeneratedFiles(configFile, content, executionWorkingDir, options.tfPath, options.command);
-			const evaluator = evaluatorFor({
-				terraformCommand: options.command,
-				terraformCliArgs: options.args,
-				tfPath: options.tfPath,
-			});
-			rendered = await evaluator.evaluateRenderedConfig(configFile, content, executionWorkingDir);
-		}
+		const evaluator = evaluatorFor({
+			terraformCommand: options.command,
+			terraformCliArgs: options.args,
+			tfPath: options.tfPath,
+		});
+		const rendered = await evaluator.evaluateRenderedConfig(configFile, content, executionWorkingDir);
 		await runHooks(rendered, 'before_hook', options.command, unitDir, executionWorkingDir);
 		const result = spawnSync(executable, [options.command, ...options.args], {
 			cwd: unitDir,
@@ -3286,7 +3312,7 @@ async function validateFile(
 	readEncryptedSops: boolean
 ): Promise<DiagnosticOutput[]> {
 	const content = await fs.readFile(filePath, 'utf8');
-	if (filePath.endsWith('.json')) {
+	if (['terragrunt.stack.hcl.json', 'terragrunt.values.hcl.json'].includes(path.basename(filePath))) {
 		try { validateJSONShape(JSON.parse(content), path.basename(filePath)); return []; }
 		catch (error) {
 			return [{
@@ -3433,10 +3459,6 @@ async function dependencyOrderedFiles(files: string[]): Promise<string[]> {
 	for (const file of files) byDirectory.set(path.dirname(await fs.realpath(file)), file);
 	const dependencies = new Map<string, string[]>();
 	for (const file of files) {
-		if (file.endsWith('.json')) {
-			dependencies.set(file, []);
-			continue;
-		}
 		const content = await fs.readFile(file, 'utf8');
 		const ast: any = parseHclSyntax(content, file, file);
 		const refs: string[] = [];
