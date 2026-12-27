@@ -1973,16 +1973,16 @@ describe('CLI configuration discovery', function () {
 		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
 			[parent, '5:17', '5:22', 'Undefined local value "nope"'],
 			[parent, '6:17', '6:25', 'Undefined local value "missing"'],
-			[parent, '7:23', '7:29', 'Missing attribute "plian" on "rules"'],
-			[parent, '8:30', '8:32', 'Cannot access "x" on value of type string']
+			[parent, '7:23', '7:29', 'This object does not have an attribute named "plian".'],
+			[parent, '8:30', '8:32', "Can't access attributes on a primitive-typed value (string)."]
 		]);
 
 		const text = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--working-dir', root], {cwd: root, encoding: 'utf8'});
 		expect(text.stderr).to.equal([
 			`${parent}: HCL validation error: Undefined local value "nope"`,
 			`${parent}: HCL validation error: Undefined local value "missing"`,
-			`${parent}: HCL validation error: Missing attribute "plian" on "rules"`,
-			`${parent}: HCL validation error: Cannot access "x" on value of type string`,
+			`${parent}: HCL validation error: This object does not have an attribute named "plian".`,
+			`${parent}: HCL validation error: Can't access attributes on a primitive-typed value (string).`,
 			''
 		].join('\n'));
 		await fs.rm(root, {recursive: true, force: true});
@@ -2006,7 +2006,7 @@ describe('CLI configuration discovery', function () {
 		expect(json.status).to.equal(1, json.stderr);
 		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
 			[unit, '3:7', '3:25', 'Undefined local value "missing_01"'],
-			[unit, '4:18', '4:24', 'Missing attribute "plian" on "rules"']
+			[unit, '4:18', '4:24', 'This object does not have an attribute named "plian".']
 		]);
 		await fs.rm(root, {recursive: true, force: true});
 	});
@@ -2071,7 +2071,7 @@ describe('CLI configuration discovery', function () {
 		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
 			[parent, '2:12', '2:17', 'Undefined local value "nope"'],
 			[unit, '8:17', '8:25', 'Undefined local value "missing"'],
-			[unit, '9:25', '9:28', 'The given key does not identify an element in this collection value: the given index is greater than or equal to the length of the collection.']
+			[unit, '9:25', '9:28', 'The given key does not identify an element in this collection value.']
 		]);
 		await fs.rm(root, {recursive: true, force: true});
 	});

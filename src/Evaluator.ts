@@ -2627,7 +2627,7 @@ export class ConfigEvaluator {
 					? indexValue(base, makeNumberValue(CtyNumber.parse(part)))
 					: attributeValue(base, part);
 			} catch (error) {
-				if (!(error instanceof Error) || isDefect(error)) throw error;
+				if (!(error instanceof Error) || isDefect(error) || error instanceof UnresolvedRenderValueError) throw error;
 				throw new ReferenceStepError(error.message, firstStep + offset);
 			}
 		}
