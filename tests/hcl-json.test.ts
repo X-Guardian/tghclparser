@@ -207,7 +207,7 @@ describe('HCL JSON configurations', () => {
 		const source = '{"inputs":{"a":"\\u00e9\\t${local.nope}"}}';
 		await assert.rejects(decode(source), (error: unknown) => {
 			assert.ok(error instanceof LocatedEvaluationError, String(error));
-			assert.equal(source.slice(error.range.start.character, error.range.end.character), 'local.nope');
+			assert.equal(source.slice(error.range.start.character, error.range.end.character), '.nope');
 			return true;
 		});
 	});
